@@ -6,6 +6,7 @@ import { useBusiness } from '../../context/BusinessContext';
 import { subscribeToMechanics } from '../../firebase/localMechanicsService';
 import { smartSearch } from '../../utils/searchEngine';
 import { InvoiceItem, getInvoiceTotal, getItemsSubtotal, getLineTotal, getStockChanges, getTaxFactor } from '../../utils/invoice';
+import { getSalePaidAmount, isCreditSale, roundMoney } from '../../utils/creditHelpers';
 
 interface EditSaleModalProps {
   sale: any;
@@ -15,7 +16,7 @@ interface EditSaleModalProps {
   onSave: (updates: Record<string, any>) => Promise<void>;
 }
 
-const PAYMENT_METHODS = ['Efectivo', 'Tarjeta', 'Transferencia'];
+const PAYMENT_METHODS = ['Efectivo', 'Tarjeta', 'Transferencia', 'Crédito'];
 const MAX_RESULTS = 6;
 
 const getProductPrice = (product: any, priceLevel?: string) => {
@@ -42,6 +43,27 @@ const EditSaleModal: React.FC<EditSaleModalProps> = ({ sale, inventory, currency
   const [error, setError] = useState('');
 
   useEffect(() => subscribeToMechanics(effectiveCompanyId, setMechanics), [effectiveCompanyId]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isSaving) {
+        e.preventDefault();
+        if (searchTerm.trim() !== '') {
+          // Primer ESC limpia el buscador para buscar otro producto sin cerrar el modal.
+          setSearchTerm('');
+          return;
+        }
+        onClose();
+      } else if (e.key === 'Enter' && (e.ctrlKey || (document.activeElement?.tagName !== 'TEXTAREA' && !searchTerm.trim()))) {
+        if (!isSaving && items.length > 0) {
+          e.preventDefault();
+          handleSave();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isSaving, items, searchTerm, client, clientRnc, paymentMethod, mechanicId, note]);
 
   const results = useMemo(
     () => (searchTerm.trim() ? smartSearch(inventory, searchTerm, ['name', 'code', 'referenceCode']).slice(0, MAX_RESULTS) : []),
@@ -71,10 +93,34 @@ const EditSaleModal: React.FC<EditSaleModalProps> = ({ sale, inventory, currency
       setError('Una factura de Crédito Fiscal debe tener RNC / Cédula.');
       return;
     }
+    if (paymentMethod === 'Crédito' && !client.trim()) {
+      setError('Una venta a Crédito debe tener el nombre del cliente.');
+      return;
+    }
 
     setIsSaving(true);
     setError('');
     try {
+      const nextIsCredit = paymentMethod === 'Crédito';
+      const existingPaid = isCreditSale(sale) ? getSalePaidAmount(sale) : 0;
+      const creditUpdates = nextIsCredit
+        ? (() => {
+            const paid = Math.min(total, existingPaid);
+            const bal = roundMoney(Math.max(0, total - paid));
+            return {
+              isCredit: true,
+              amountPaid: paid,
+              balanceDue: bal <= 0.01 ? 0 : bal,
+              creditStatus: bal <= 0.01 ? 'paid' : paid > 0 ? 'partial' : 'pending',
+            };
+          })()
+        : {
+            isCredit: false,
+            amountPaid: total,
+            balanceDue: 0,
+            creditStatus: 'paid',
+          };
+
       await onSave({
         items,
         total,
@@ -82,7 +128,8 @@ const EditSaleModal: React.FC<EditSaleModalProps> = ({ sale, inventory, currency
         clientRnc: clientRnc.trim(),
         paymentMethod,
         mechanicId: mechanicId || null,
-        note: note.trim()
+        note: note.trim(),
+        ...creditUpdates,
       });
     } catch (e: any) {
       console.error(e);

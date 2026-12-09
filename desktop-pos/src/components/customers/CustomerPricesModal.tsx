@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Search, Tag, Trash2, X } from 'lucide-react';
 import { smartSearch } from '../../utils/searchEngine';
@@ -19,6 +19,21 @@ const CustomerPricesModal: React.FC<CustomerPricesModalProps> = ({ customer, inv
   const [searchTerm, setSearchTerm] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isSaving) {
+        e.preventDefault();
+        if (searchTerm.trim() !== '') {
+          setSearchTerm('');
+          return;
+        }
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isSaving, searchTerm, onClose]);
 
   const results = useMemo(() => {
     if (!searchTerm.trim()) return [];

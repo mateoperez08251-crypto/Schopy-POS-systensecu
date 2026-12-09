@@ -66,7 +66,7 @@ const BarcodeGenerator: React.FC<BarcodeGeneratorProps> = ({ inventory, showToas
 
   const onAssignCodeToProduct = async (productId: string, newCode: string, updatedName?: string) => {
     const cleanCode = (newCode || '').trim();
-    const duplicate = inventory.find(p => (p.code || '').trim() === cleanCode && p.id !== productId);
+    const duplicate = inventory.find(p => String(p.code ?? '').trim() === cleanCode && p.id !== productId);
     if (duplicate) {
       showToast?.(`El código "${cleanCode}" ya pertenece a: ${duplicate.name}`, 'error');
       return false;
@@ -178,6 +178,24 @@ const BarcodeGenerator: React.FC<BarcodeGeneratorProps> = ({ inventory, showToas
     if (!q) return [];
     return smartSearch(inventory, q, ['name', 'code', 'referenceCode', 'category']).slice(0, 6);
   }, [inventory, searchQuery]);
+
+  // Tecla ESC limpia la búsqueda o desvincula el producto seleccionado para buscar otro
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (searchQuery.trim() !== '') {
+        e.preventDefault();
+        setSearchQuery('');
+      } else if (linkedProduct) {
+        e.preventDefault();
+        setLinkedProduct(null);
+        setProductName('');
+        setProductPrice('');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [searchQuery, linkedProduct]);
 
   // Validación del código actual
   const validation = useMemo(

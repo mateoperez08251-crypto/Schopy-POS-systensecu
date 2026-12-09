@@ -1,17 +1,74 @@
 import React, { useState, useMemo } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Search, Plus, Filter, Truck, Edit, Trash2, ChevronDown, AlertTriangle, FileSpreadsheet, Download, Barcode } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import { Search, Plus, Filter, Truck, Edit, Trash2, ChevronDown, AlertTriangle, FileSpreadsheet, Download, Barcode, CheckCircle2, X, FolderOpen, ArrowUpDown, ArrowUp, ArrowDown, ScanSearch } from 'lucide-react';
 import { smartSearch } from '../utils/searchEngine';
+import { createScanDetector, classifyScannedPayload, extractProductNameFromQr } from '../utils/scanDetector';
 import ProductFormModal from '../components/inventory/ProductFormModal';
 import ConfirmDeleteModal from '../components/inventory/ConfirmDeleteModal';
 import ImportExcelModal from '../components/inventory/ImportExcelModal';
+import ExcelExportModal, { type ExcelReportOption } from '../components/excel/ExcelExportModal';
+import type { ExcelDeliveryMode, ExcelStyleMode, InventoryReportId } from '../utils/excelExportPro';
+import { openDataFolderInExplorer, revealFileInExplorer } from '../services/diskStorage';
 import { useAuth } from '../context/AuthContext';
 import { useBusiness } from '../context/BusinessContext';
-import { addInventoryItem, updateInventoryItem, deleteInventoryItem } from '../firebase/inventoryService';
+import { addInventoryItem, updateInventoryItem, deleteInventoryItem, adjustInventoryStock } from '../firebase/inventoryService';
+
+const INVENTORY_EXCEL_REPORTS: ExcelReportOption[] = [
+  {
+    id: 'inv_resumen',
+    label: 'Resumen Ejecutivo de Inventario',
+    description: 'KPIs de inversión, valor de venta, ganancia potencial, categorías y 1 gráfica de barras sobria.',
+    defaultExecutive: true,
+  },
+  {
+    id: 'inv_detalle',
+    label: 'Detalle de Productos (Orden A-Z)',
+    description: 'Catálogo completo ordenado alfabéticamente con stock, costos, precios y fórmulas verificadas.',
+    defaultExecutive: true,
+  },
+  {
+    id: 'inv_alertas',
+    label: 'Alertas de Stock Bajo y Vencimientos',
+    description: 'Lista de productos agotados, por debajo del mínimo y próximos a vencer o vencidos.',
+    defaultExecutive: false,
+  },
+  {
+    id: 'inv_compras',
+    label: 'Plan de Compras por Proveedor',
+    description: 'Sugerencia de reabastecimiento agrupada por suplidor con inversión estimada.',
+    defaultExecutive: false,
+  },
+];
 
 // Pintar miles de filas a la vez traba la entrada a la pantalla; la búsqueda sigue cubriendo todo.
 const ROWS_PER_PAGE = 100;
+
+type InventorySortKey =
+  | 'name-asc'
+  | 'name-desc'
+  | 'date-desc'
+  | 'date-asc'
+  | 'stock-asc'
+  | 'stock-desc'
+  | 'price-asc'
+  | 'price-desc'
+  | 'code-asc'
+  | 'code-desc'
+  | 'supplier-asc'
+  | 'supplier-desc';
+
+const getItemTimestamp = (p: any): number => {
+  const raw = p?.createdAt || p?.updatedAt || p?.dateAdded || '';
+  if (!raw) return 0;
+  if (typeof raw === 'number') return raw;
+  if (typeof raw?.toMillis === 'function') return raw.toMillis();
+  if (typeof raw?.seconds === 'number') return raw.seconds * 1000;
+  const parsed = Date.parse(String(raw));
+  return Number.isNaN(parsed) ? 0 : parsed;
+};
+
+const compareNameAsc = (a: any, b: any) =>
+  String(a?.name || '').localeCompare(String(b?.name || ''), 'es', { sensitivity: 'base', numeric: true });
 
 const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setInventory: (inv: any[]) => void, suppliers?: any[], showToast?: (m: string, t?: 'success'|'error'|'info') => void }) => {
   const { userData, companyId, firebaseUser } = useAuth();
@@ -23,7 +80,22 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
   const [supplierTerm, setSupplierTerm] = useState('');
   const [stockFilter, setStockFilter] = useState(''); // 'low' | 'ok' | ''
   const [expirationFilter, setExpirationFilter] = useState(''); // 'soon' | 'expired' | ''
+  const [sortBy, setSortBy] = useState<InventorySortKey>('name-asc'); // Alfabético A-Z por defecto siempre
   const [showFilters, setShowFilters] = useState(false);
+
+  const toggleColumnSort = (field: 'name' | 'code' | 'supplier' | 'price' | 'stock') => {
+    setSortBy((prev) => {
+      const asc = `${field}-asc` as InventorySortKey;
+      const desc = `${field}-desc` as InventorySortKey;
+      return prev === asc ? desc : asc;
+    });
+  };
+
+  const renderSortIcon = (field: 'name' | 'code' | 'supplier' | 'price' | 'stock') => {
+    if (sortBy === `${field}-asc`) return <ArrowUp size={13} style={{ color: 'var(--accent-primary)' }} />;
+    if (sortBy === `${field}-desc`) return <ArrowDown size={13} style={{ color: 'var(--accent-primary)' }} />;
+    return <ArrowUpDown size={12} style={{ opacity: 0.35 }} />;
+  };
 
   const activeFilterCount = [stockFilter, expirationFilter].filter(Boolean).length;
   
@@ -35,10 +107,18 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [productToDelete, setProductToDelete] = useState<any | null>(null);
   const [visibleRows, setVisibleRows] = useState(ROWS_PER_PAGE);
+  const [exportNotice, setExportNotice] = useState<{ title: string; detail: string; isError?: boolean; savedPath?: string | null } | null>(null);
+  const [isExportingExcel, setIsExportingExcel] = useState(false);
+  const [isExcelModalOpen, setIsExcelModalOpen] = useState(false);
+
+  const showExportNotice = (title: string, detail: string, isError = false, savedPath?: string | null) => {
+    setExportNotice({ title, detail, isError, savedPath });
+    setTimeout(() => setExportNotice(null), 6500);
+  };
 
   React.useEffect(() => {
     setVisibleRows(ROWS_PER_PAGE);
-  }, [searchTerm, supplierTerm, stockFilter, expirationFilter]);
+  }, [searchTerm, supplierTerm, stockFilter, expirationFilter, sortBy]);
 
   // Producto nuevo pedido desde la pantalla de códigos de barras
   React.useEffect(() => {
@@ -63,35 +143,76 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
     navigate(location.pathname, { replace: true, state: null });
   }, [location.state]);
 
-  // Escáner Inteligente (Barcode + IA Fetch)
+  // Escáner Inteligente (Barcode 1D vs QR con nombre) + Tecla ESC para volver a buscar otro ítem
   React.useEffect(() => {
-    let barcodeBuffer = '';
-    let timeoutId: any;
+    const detector = createScanDetector();
 
     const handleKeyDown = async (e: KeyboardEvent) => {
       if (isModalOpen || isImportModalOpen || isDeleteModalOpen) return;
+
+      if (e.key === 'Escape') {
+        if (showFilters) {
+          e.preventDefault();
+          setShowFilters(false);
+          return;
+        }
+        if (searchTerm.trim() !== '' || supplierTerm.trim() !== '') {
+          e.preventDefault();
+          setSearchTerm('');
+          setSupplierTerm('');
+          return;
+        }
+      }
+
       // Ignorar si el usuario está escribiendo en un input
       const target = e.target as HTMLElement;
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return;
+      if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
 
-      if (e.key === 'Enter' && barcodeBuffer.length > 5) {
-        e.preventDefault();
-        const scannedCode = barcodeBuffer;
-        barcodeBuffer = '';
-        
-        // Verificar si ya existe
-        const existing = inventory.find(p => p.code === scannedCode);
-        if (existing) {
-           if (showToast) showToast(`El producto ${existing.name} ya existe.`, 'info');
-           handleOpenModal(existing);
-           return;
+      const { code: scannedRaw } = detector.push(e.key, e.timeStamp);
+      if (!scannedRaw) return;
+
+      e.preventDefault();
+      const kind = classifyScannedPayload(scannedRaw);
+
+      if (kind === 'qr-text') {
+        // El QR contiene un nombre/descripción: buscar si existe por nombre o abrir nuevo con ese nombre (NO en código)
+        const qrName = extractProductNameFromQr(scannedRaw);
+        const byName = inventory.find(p => String(p.name ?? '').trim().toLowerCase() === qrName.toLowerCase());
+        if (byName) {
+          if (showToast) showToast(`Producto encontrado por QR: ${byName.name}`, 'info');
+          handleOpenModal(byName);
+        } else {
+          setEditingProduct({ code: '', name: qrName, price: '', costPrice: '', stock: '', minStock: 5, category: config.defaultCategories[0] });
+          setIsModalOpen(true);
+          if (showToast) showToast('QR detectado: se colocó en el Nombre del producto.', 'info');
         }
+        return;
+      }
 
-        // Producto nuevo -> Abrir modal y buscar
-        setEditingProduct({ code: scannedCode, name: 'Buscando con IA...', price: 0, costPrice: 0, stock: 0, minStock: 10, category: config.defaultCategories[0] });
-        setIsModalOpen(true);
+      const scannedCode = scannedRaw;
+      const existing = inventory.find(p => String(p.code ?? '').trim().toLowerCase() === scannedCode.toLowerCase());
+      if (existing) {
+        if (showToast) showToast(`El producto ${existing.name} ya existe.`, 'info');
+        handleOpenModal(existing);
+        return;
+      }
+
+      // Producto nuevo por código de barras -> Abrir modal y buscar autocompletado solo si es numérico
+      const isNumericBarcode = /^\d{8,14}$/.test(scannedCode);
+      setEditingProduct({
+        code: scannedCode,
+        name: isNumericBarcode ? 'Buscando con IA...' : '',
+        price: '',
+        costPrice: '',
+        stock: '',
+        minStock: 5,
+        category: config.defaultCategories[0]
+      });
+      setIsModalOpen(true);
+
+      if (isNumericBarcode) {
         if (showToast) showToast('Escaneado. Buscando producto en la nube...', 'info');
-        
         try {
           const res = await fetch(`https://world.openfoodfacts.org/api/v2/product/${scannedCode}.json`);
           const data = await res.json();
@@ -108,21 +229,12 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
           console.error(err);
           setEditingProduct((prev: any) => ({ ...prev, name: '' }));
         }
-        return;
-      }
-
-      // Si presiona números rápido (escáner USB simula teclado rápido)
-      if (e.key.length === 1 && !isNaN(Number(e.key))) {
-        barcodeBuffer += e.key;
-        clearTimeout(timeoutId);
-        // Si no se presiona nada en 150ms, limpiar buffer (para ignorar tipeo humano lento)
-        timeoutId = setTimeout(() => { barcodeBuffer = ''; }, 150);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [inventory, showToast, isModalOpen, isImportModalOpen, isDeleteModalOpen]);
+  }, [inventory, showToast, isModalOpen, isImportModalOpen, isDeleteModalOpen, showFilters, searchTerm, supplierTerm, config.defaultCategories]);
 
   const handleOpenModal = (product: any | null = null) => {
     setEditingProduct(product);
@@ -134,35 +246,51 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
   };
 
   const handleSaveBatch = async (items: any[]) => {
-    let addedCount = 0;
-    
+    // Códigos ya usados (inventario actual + los que vienen antes en el mismo Excel)
+    const usedCodes = new Set(inventory.map(p => String(p.code ?? '').trim()).filter(Boolean));
+    const toAdd: any[] = [];
+    let skippedDuplicates = 0;
+    let skippedEmpty = 0;
+
     for (const item of items) {
-      if (!item.name || item.price === undefined) continue;
-      
-      const productData = {
+      const name = String(item.name ?? '').trim();
+      if (!name) { skippedEmpty++; continue; }
+      const code = String(item.code ?? '').trim();
+      if (code && usedCodes.has(code)) { skippedDuplicates++; continue; }
+      if (code) usedCodes.add(code);
+
+      toAdd.push({
         ...item,
+        name,
+        code,
         companyId: currentCompanyId,
         dateAdded: new Date().toISOString().split('T')[0]
-      };
-      
-      try {
-        await addInventoryItem(currentCompanyId, productData);
-        addedCount++;
-      } catch (err) {
-        console.error("Error importing item:", err);
-      }
+      });
     }
-    
+
+    // En paralelo: antes iba uno por uno y sin internet cada producto se quedaba esperando
+    const results = await Promise.allSettled(toAdd.map(p => addInventoryItem(currentCompanyId, p)));
+    const addedCount = results.filter(r => r.status === 'fulfilled').length;
+    const failedCount = results.length - addedCount;
+    results.forEach(r => { if (r.status === 'rejected') console.error('Error importing item:', r.reason); });
+
     if (showToast) {
-      showToast(`¡Se importaron ${addedCount} productos con éxito!`, 'success');
+      const extras: string[] = [];
+      if (skippedDuplicates) extras.push(`${skippedDuplicates} con código repetido`);
+      if (skippedEmpty) extras.push(`${skippedEmpty} sin nombre`);
+      if (failedCount) extras.push(`${failedCount} con error`);
+      showToast(
+        `Se importaron ${addedCount} productos${extras.length ? ` (omitidos: ${extras.join(', ')})` : ''}`,
+        failedCount ? 'error' : 'success'
+      );
     }
   };
 
   const handleSaveProduct = async (productData: any) => {
     // Validación de código de barras duplicado con normalización
-    const cleanCode = (productData.code || '').trim();
+    const cleanCode = String(productData.code ?? '').trim();
     if (cleanCode !== '') {
-      const duplicate = inventory.find(p => (p.code || '').trim() === cleanCode && p.id !== productData.id);
+      const duplicate = inventory.find(p => String(p.code ?? '').trim() === cleanCode && p.id !== productData.id);
       if (duplicate) {
         if (showToast) showToast(`El código de barras "${cleanCode}" ya pertenece a: ${duplicate.name}`, 'error');
         return false;
@@ -171,8 +299,19 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
 
     try {
       if (productData.id) {
-        // Editar producto existente
-        await updateInventoryItem(productData.id, productData);
+        // Editar producto existente. El stock se aplica como DIFERENCIA respecto al valor
+        // que tenía cuando se abrió el formulario: así no se pisan las ventas/entradas
+        // que ocurrieron mientras el formulario estaba abierto.
+        const original = (editingProduct && editingProduct.id === productData.id)
+          ? editingProduct
+          : inventory.find(p => p.id === productData.id);
+        const originalStock = Number(original?.stock) || 0;
+        const newStock = Number(productData.stock) || 0;
+        const { stock: _ignored, ...otherFields } = productData;
+        await updateInventoryItem(productData.id, otherFields);
+        if (newStock !== originalStock) {
+          await adjustInventoryStock(productData.id, newStock - originalStock);
+        }
         if (showToast) showToast('Producto actualizado correctamente', 'success');
       } else {
         // Guardar nuevo producto
@@ -208,21 +347,57 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
     setProductToDelete(null);
   };
 
-  const handleExportExcel = () => {
-    const dataToExport = filteredInventory.map(p => ({
-      'Código': p.code || '',
-      'Ref': p.referenceCode || '',
-      'Nombre': p.name || '',
-      'Suplidor': p.supplier || '',
-      'Stock': p.stock || 0,
-      'Precio Costo': p.costPrice || 0,
-      'Precio Venta': p.price || 0,
-      'Ubicación': p.location || ''
-    }));
-    const worksheet = XLSX.utils.json_to_sheet(dataToExport);
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, "Inventario");
-    XLSX.writeFile(workbook, `Inventario_${new Date().toISOString().split('T')[0]}.xlsx`);
+  const handleOpenExcelModal = () => {
+    if (isExportingExcel) return;
+    if (filteredInventory.length === 0) {
+      showExportNotice('Sin productos para exportar', 'No hay artículos visibles con los filtros actuales.', true);
+      return;
+    }
+    setIsExcelModalOpen(true);
+  };
+
+  const handleConfirmExportExcel = async (excelConfig: {
+    style: ExcelStyleMode;
+    delivery: ExcelDeliveryMode;
+    reports: string[];
+    includeBarChart: boolean;
+  }) => {
+    if (isExportingExcel) return;
+    setIsExportingExcel(true);
+    try {
+      const { exportInventoryExcelPro } = await import('../utils/excelExportPro');
+      const res = await exportInventoryExcelPro(
+        filteredInventory,
+        {
+          companyName: userData?.companyName,
+          taxId: userData?.taxId,
+          currency: userData?.currency || '$',
+          generatedBy: userData?.name,
+          logoUrl: userData?.logoUrl,
+        },
+        {
+          style: excelConfig.style,
+          delivery: excelConfig.delivery,
+          reports: excelConfig.reports as InventoryReportId[],
+          includeBarChart: excelConfig.includeBarChart,
+        }
+      );
+      const countFiles = res.files.length;
+      const modeLabel = excelConfig.style === 'ejecutivo' ? 'Ejecutivo' : 'Completo';
+      showExportNotice(
+        countFiles > 1 ? `${countFiles} archivos Excel de Inventario` : `Excel ${modeLabel} generado`,
+        countFiles > 1
+          ? `${res.count} producto(s) · Guardados en Documentos\\SchopyPOS\\Reportes_Excel`
+          : `${res.fileName} · ${res.count} producto(s) · ${excelConfig.reports.length} hoja(s)`,
+        false,
+        res.savedPath
+      );
+    } catch (err) {
+      console.error('Error exportando inventario a Excel:', err);
+      showExportNotice('Error al exportar Excel', 'No se pudo generar el archivo. Intenta nuevamente.', true);
+    } finally {
+      setIsExportingExcel(false);
+    }
   };
 
   const clearAllFilters = () => {
@@ -232,20 +407,21 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
     setExpirationFilter('');
   };
 
-  // Lógica de filtrado con búsqueda mejorada
+  // Lógica de filtrado y ordenamiento (Alfabético A-Z por defecto siempre, con alternancia)
   const filteredInventory = useMemo(() => {
-    let result = inventory;
+    let result = [...inventory];
 
-    // Filtro por proveedor
-    if (supplierTerm) {
-      result = result.filter(p => p.supplier.toLowerCase().includes(supplierTerm.toLowerCase()));
+    // Filtro por proveedor (seguro ante productos sin suplidor)
+    if (supplierTerm.trim()) {
+      const supQuery = supplierTerm.trim().toLowerCase();
+      result = result.filter(p => String(p.supplier || '').toLowerCase().includes(supQuery));
     }
 
     // Filtro por estado de stock
     if (stockFilter === 'low') {
-      result = result.filter(p => p.stock < (p.minStock || 20));
+      result = result.filter(p => (Number(p.stock) || 0) < (Number(p.minStock) || 20));
     } else if (stockFilter === 'ok') {
-      result = result.filter(p => p.stock >= (p.minStock || 20));
+      result = result.filter(p => (Number(p.stock) || 0) >= (Number(p.minStock) || 20));
     }
 
     // Filtro por caducidad
@@ -267,13 +443,65 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
       }
     }
 
-    // Búsqueda inteligente ultra-rápida y tolerante a fallos
-    if (searchTerm) {
+    // Búsqueda inteligente estricta para códigos de barras y tolerante para texto
+    if (searchTerm.trim()) {
       result = smartSearch(result, searchTerm, ['name', 'code', 'referenceCode', 'supplier', 'category']);
     }
 
+    // Ordenamiento determinista (evita saltos visuales y mantiene A-Z por defecto)
+    result = [...result].sort((a, b) => {
+      switch (sortBy) {
+        case 'name-asc':
+          return compareNameAsc(a, b);
+        case 'name-desc':
+          return compareNameAsc(b, a);
+        case 'date-desc': {
+          const diff = getItemTimestamp(b) - getItemTimestamp(a);
+          return diff !== 0 ? diff : compareNameAsc(a, b);
+        }
+        case 'date-asc': {
+          const diff = getItemTimestamp(a) - getItemTimestamp(b);
+          return diff !== 0 ? diff : compareNameAsc(a, b);
+        }
+        case 'stock-asc': {
+          const diff = (Number(a.stock) || 0) - (Number(b.stock) || 0);
+          return diff !== 0 ? diff : compareNameAsc(a, b);
+        }
+        case 'stock-desc': {
+          const diff = (Number(b.stock) || 0) - (Number(a.stock) || 0);
+          return diff !== 0 ? diff : compareNameAsc(a, b);
+        }
+        case 'price-asc': {
+          const diff = (Number(a.price) || 0) - (Number(b.price) || 0);
+          return diff !== 0 ? diff : compareNameAsc(a, b);
+        }
+        case 'price-desc': {
+          const diff = (Number(b.price) || 0) - (Number(a.price) || 0);
+          return diff !== 0 ? diff : compareNameAsc(a, b);
+        }
+        case 'code-asc': {
+          const diff = String(a.code || '').localeCompare(String(b.code || ''), 'es', { sensitivity: 'base', numeric: true });
+          return diff !== 0 ? diff : compareNameAsc(a, b);
+        }
+        case 'code-desc': {
+          const diff = String(b.code || '').localeCompare(String(a.code || ''), 'es', { sensitivity: 'base', numeric: true });
+          return diff !== 0 ? diff : compareNameAsc(a, b);
+        }
+        case 'supplier-asc': {
+          const diff = String(a.supplier || 'zzz').localeCompare(String(b.supplier || 'zzz'), 'es', { sensitivity: 'base', numeric: true });
+          return diff !== 0 ? diff : compareNameAsc(a, b);
+        }
+        case 'supplier-desc': {
+          const diff = String(b.supplier || '').localeCompare(String(a.supplier || ''), 'es', { sensitivity: 'base', numeric: true });
+          return diff !== 0 ? diff : compareNameAsc(a, b);
+        }
+        default:
+          return compareNameAsc(a, b);
+      }
+    });
+
     return result;
-  }, [inventory, searchTerm, supplierTerm, stockFilter, expirationFilter]);
+  }, [inventory, searchTerm, supplierTerm, stockFilter, expirationFilter, sortBy]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
@@ -286,7 +514,15 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
             <h1 style={{ fontSize: '1.75rem', fontWeight: 800 }}>Inventario</h1>
             <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Gestión de productos y existencias</p>
           </div>
-          <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+            <button
+              className="btn btn-outline"
+              onClick={() => navigate('/inventory-lookup')}
+              style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700 }}
+              title="Abrir módulo dedicado de consulta rápida y conteo físico"
+            >
+              <ScanSearch size={18} /> Consulta / Conteo
+            </button>
             <button
               className="btn btn-outline"
               onClick={() => openBarcodeGenerator(null)}
@@ -297,10 +533,23 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
             <button className="btn" onClick={() => setIsImportModalOpen(true)} style={{ display: 'flex', alignItems: 'center', gap: '8px', background: 'var(--bg-app)', border: '1px solid var(--border-medium)' }}>
               <FileSpreadsheet size={18} /> Importar
             </button>
-            <button className="btn" onClick={handleExportExcel} style={{ display: 'flex', alignItems: 'center', gap: '8px', background: 'var(--bg-app)', border: '1px solid var(--border-medium)' }}>
-              <Download size={18} /> Exportar Excel
+            <button
+              className="btn"
+              onClick={handleOpenExcelModal}
+              disabled={isExportingExcel}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                background: 'var(--bg-app)',
+                border: '1px solid var(--border-medium)',
+                opacity: isExportingExcel ? 0.65 : 1,
+                cursor: isExportingExcel ? 'wait' : 'pointer',
+              }}
+            >
+              <Download size={18} /> {isExportingExcel ? 'Generando Excel...' : 'Exportar Excel'}
             </button>
-            <button className="btn btn-primary" onClick={() => handleOpenModal()} style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <button data-guide="inv-add-btn" className="btn btn-primary" onClick={() => handleOpenModal()} style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <Plus size={18} /> Nuevo Producto
             </button>
           </div>
@@ -310,20 +559,30 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
         <div className="card" style={{ padding: '16px', marginBottom: '24px', display: 'flex', gap: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
           
           {/* Búsqueda por Nombre / Código */}
-          <div className="search-bar" style={{ flex: '1 1 250px', display: 'flex', alignItems: 'center', background: 'var(--bg-app)', padding: '10px 16px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-medium)' }}>
-            <Search size={18} style={{ color: 'var(--text-secondary)', marginRight: '12px' }} />
+          <div className="search-bar" style={{ flex: '1 1 240px', display: 'flex', alignItems: 'center', background: 'var(--bg-app)', padding: '10px 14px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-medium)', gap: '8px' }}>
+            <Search size={18} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
             <input 
               type="text" 
-              placeholder="Buscar por código o nombre..." 
+              placeholder="Buscar por código o nombre (ESC limpia)..." 
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               style={{ background: 'transparent', border: 'none', color: 'var(--text-primary)', width: '100%', outline: 'none' }}
             />
+            {searchTerm && (
+              <button
+                type="button"
+                onClick={() => setSearchTerm('')}
+                title="Limpiar búsqueda (ESC)"
+                style={{ background: 'transparent', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: '2px', display: 'flex' }}
+              >
+                <X size={15} />
+              </button>
+            )}
           </div>
 
           {/* Búsqueda por Proveedor (Suplidor) */}
-          <div className="search-bar" style={{ flex: '1 1 200px', display: 'flex', alignItems: 'center', background: 'var(--bg-app)', padding: '10px 16px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-medium)' }}>
-            <Truck size={18} style={{ color: 'var(--text-secondary)', marginRight: '12px' }} />
+          <div className="search-bar" style={{ flex: '1 1 190px', display: 'flex', alignItems: 'center', background: 'var(--bg-app)', padding: '10px 14px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-medium)', gap: '8px' }}>
+            <Truck size={18} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
             <input 
               type="text" 
               placeholder="Buscar suplidor..." 
@@ -331,6 +590,46 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
               onChange={(e) => setSupplierTerm(e.target.value)}
               style={{ background: 'transparent', border: 'none', color: 'var(--text-primary)', width: '100%', outline: 'none' }}
             />
+            {supplierTerm && (
+              <button
+                type="button"
+                onClick={() => setSupplierTerm('')}
+                title="Limpiar suplidor"
+                style={{ background: 'transparent', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: '2px', display: 'flex' }}
+              >
+                <X size={15} />
+              </button>
+            )}
+          </div>
+
+          {/* Selector de Ordenamiento (A-Z por defecto siempre) */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', background: 'var(--bg-app)', padding: '8px 12px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-medium)' }}>
+            <ArrowUpDown size={16} style={{ color: 'var(--accent-primary)', flexShrink: 0 }} />
+            <select
+              aria-label="Ordenar inventario por"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as InventorySortKey)}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: 'var(--text-primary)',
+                fontSize: '0.86rem',
+                fontWeight: 600,
+                outline: 'none',
+                cursor: 'pointer',
+              }}
+            >
+              <option value="name-asc">Nombre (A → Z)</option>
+              <option value="name-desc">Nombre (Z → A)</option>
+              <option value="date-desc">Fecha (Más recientes)</option>
+              <option value="date-asc">Fecha (Más antiguos)</option>
+              <option value="stock-asc">Stock (Menor → Mayor)</option>
+              <option value="stock-desc">Stock (Mayor → Menor)</option>
+              <option value="price-asc">Precio (Menor → Mayor)</option>
+              <option value="price-desc">Precio (Mayor → Menor)</option>
+              <option value="code-asc">Código (A → Z)</option>
+              <option value="supplier-asc">Suplidor (A → Z)</option>
+            </select>
           </div>
 
           {/* Botón Filtros Avanzados */}
@@ -457,16 +756,42 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
 
         {/* Tabla de Productos */}
         <div className="card" style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+          <div style={{ padding: '10px 16px', borderBottom: '1px solid var(--border-light)', background: 'var(--bg-app)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+            <span>
+              Mostrando <strong style={{ color: 'var(--text-primary)' }}>{Math.min(visibleRows, filteredInventory.length)}</strong> de{' '}
+              <strong style={{ color: 'var(--text-primary)' }}>{filteredInventory.length}</strong> producto(s)
+              {filteredInventory.length !== inventory.length && ` (de ${inventory.length} totales en catálogo)`}
+            </span>
+            {sortBy !== 'name-asc' && (
+              <button
+                type="button"
+                onClick={() => setSortBy('name-asc')}
+                style={{ background: 'none', border: 'none', color: 'var(--accent-primary)', fontWeight: 700, fontSize: '0.78rem', cursor: 'pointer' }}
+              >
+                Volver a orden A → Z
+              </button>
+            )}
+          </div>
           <div style={{ overflowX: 'auto', flex: 1 }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
               <thead style={{ position: 'sticky', top: 0, background: 'var(--bg-card)', zIndex: 1, boxShadow: '0 1px 2px rgba(0,0,0,0.1)' }}>
                 <tr>
-                  <th style={{ padding: '16px', borderBottom: '1px solid var(--border-medium)', color: 'var(--text-secondary)', fontWeight: 600, fontSize: '0.85rem' }}>Código</th>
-                  <th style={{ padding: '16px', borderBottom: '1px solid var(--border-medium)', color: 'var(--text-secondary)', fontWeight: 600, fontSize: '0.85rem' }}>Producto</th>
-                  <th style={{ padding: '16px', borderBottom: '1px solid var(--border-medium)', color: 'var(--text-secondary)', fontWeight: 600, fontSize: '0.85rem' }}>Suplidor</th>
-                  <th style={{ padding: '16px', borderBottom: '1px solid var(--border-medium)', color: 'var(--text-secondary)', fontWeight: 600, fontSize: '0.85rem', textAlign: 'right' }}>Precio</th>
+                  <th onClick={() => toggleColumnSort('code')} style={{ padding: '16px', borderBottom: '1px solid var(--border-medium)', color: 'var(--text-secondary)', fontWeight: 600, fontSize: '0.85rem', cursor: 'pointer', userSelect: 'none' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>Código {renderSortIcon('code')}</span>
+                  </th>
+                  <th onClick={() => toggleColumnSort('name')} style={{ padding: '16px', borderBottom: '1px solid var(--border-medium)', color: 'var(--text-secondary)', fontWeight: 600, fontSize: '0.85rem', cursor: 'pointer', userSelect: 'none' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>Producto {renderSortIcon('name')}</span>
+                  </th>
+                  <th onClick={() => toggleColumnSort('supplier')} style={{ padding: '16px', borderBottom: '1px solid var(--border-medium)', color: 'var(--text-secondary)', fontWeight: 600, fontSize: '0.85rem', cursor: 'pointer', userSelect: 'none' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>Suplidor {renderSortIcon('supplier')}</span>
+                  </th>
+                  <th onClick={() => toggleColumnSort('price')} style={{ padding: '16px', borderBottom: '1px solid var(--border-medium)', color: 'var(--text-secondary)', fontWeight: 600, fontSize: '0.85rem', textAlign: 'right', cursor: 'pointer', userSelect: 'none' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', justifyContent: 'flex-end' }}>Precio {renderSortIcon('price')}</span>
+                  </th>
                   <th style={{ padding: '16px', borderBottom: '1px solid var(--border-medium)', color: 'var(--text-secondary)', fontWeight: 600, fontSize: '0.85rem', textAlign: 'center' }}>Margen</th>
-                  <th style={{ padding: '16px', borderBottom: '1px solid var(--border-medium)', color: 'var(--text-secondary)', fontWeight: 600, fontSize: '0.85rem', textAlign: 'center' }}>Stock</th>
+                  <th onClick={() => toggleColumnSort('stock')} style={{ padding: '16px', borderBottom: '1px solid var(--border-medium)', color: 'var(--text-secondary)', fontWeight: 600, fontSize: '0.85rem', textAlign: 'center', cursor: 'pointer', userSelect: 'none' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', justifyContent: 'center' }}>Stock {renderSortIcon('stock')}</span>
+                  </th>
                   <th style={{ padding: '16px', borderBottom: '1px solid var(--border-medium)', color: 'var(--text-secondary)', fontWeight: 600, fontSize: '0.85rem', textAlign: 'right' }}>Acciones</th>
                 </tr>
               </thead>
@@ -532,9 +857,12 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
               </tbody>
             </table>
             {filteredInventory.length > visibleRows && (
-              <div style={{ padding: '16px', textAlign: 'center', borderTop: '1px solid var(--border-light)' }}>
+              <div style={{ padding: '16px', textAlign: 'center', borderTop: '1px solid var(--border-light)', display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
                 <button className="btn btn-outline" onClick={() => setVisibleRows(rows => rows + ROWS_PER_PAGE)}>
-                  Mostrar más ({filteredInventory.length - visibleRows} restantes)
+                  Mostrar más (+{Math.min(ROWS_PER_PAGE, filteredInventory.length - visibleRows)})
+                </button>
+                <button className="btn btn-outline" onClick={() => setVisibleRows(filteredInventory.length)}>
+                  Mostrar todos ({filteredInventory.length})
                 </button>
               </div>
             )}
@@ -564,6 +892,94 @@ const Inventory = ({ inventory, suppliers, showToast }: { inventory: any[], setI
         onClose={() => setIsImportModalOpen(false)}
         onSaveBatch={handleSaveBatch}
       />
+
+      <ExcelExportModal
+        isOpen={isExcelModalOpen}
+        onClose={() => setIsExcelModalOpen(false)}
+        title="Exportar Inventario a Excel"
+        subtitle={`${filteredInventory.length} producto(s) seleccionados · Orden alfabético A-Z`}
+        reports={INVENTORY_EXCEL_REPORTS}
+        isExporting={isExportingExcel}
+        onConfirm={handleConfirmExportExcel}
+      />
+
+      {/* Aviso personalizado de Exportación Excel (estilo Dashboard) */}
+      {exportNotice && (
+        <div
+          style={{
+            position: 'fixed',
+            bottom: 30,
+            right: 30,
+            background: 'var(--bg-card)',
+            color: 'var(--text-primary)',
+            border: `1px solid ${exportNotice.isError ? 'var(--accent-danger)' : 'var(--accent-success)'}`,
+            padding: '14px 20px',
+            borderRadius: '14px',
+            zIndex: 10000,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '12px',
+            boxShadow: 'var(--shadow-lg)',
+            animation: 'popIn 0.3s ease-out',
+            maxWidth: '460px',
+          }}
+        >
+          <div
+            style={{
+              width: '34px',
+              height: '34px',
+              borderRadius: '10px',
+              background: exportNotice.isError ? 'var(--accent-danger-light)' : 'var(--accent-success-light)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            {exportNotice.isError ? (
+              <AlertTriangle size={18} color="var(--accent-danger)" />
+            ) : (
+              <CheckCircle2 size={18} color="var(--accent-success)" />
+            )}
+          </div>
+          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <div style={{ fontSize: '0.9rem', fontWeight: 700, color: 'var(--text-primary)' }}>{exportNotice.title}</div>
+            <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', wordBreak: 'break-word' }}>
+              {exportNotice.detail}
+            </div>
+            {!exportNotice.isError && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (exportNotice.savedPath) {
+                    void revealFileInExplorer(exportNotice.savedPath);
+                  } else {
+                    void openDataFolderInExplorer('Reportes_Excel');
+                  }
+                }}
+                style={{
+                  alignSelf: 'flex-start',
+                  marginTop: '2px',
+                  padding: '4px 10px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--accent-primary)',
+                  background: 'var(--accent-primary-light)',
+                  color: 'var(--accent-primary)',
+                  fontSize: '0.74rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                }}
+              >
+                <FolderOpen size={13} /> Ver en Explorador
+              </button>
+            )}
+          </div>
+          <X size={16} style={{ cursor: 'pointer', color: 'var(--text-muted)', flexShrink: 0 }} onClick={() => setExportNotice(null)} />
+        </div>
+      )}
     </div>
   );
 };

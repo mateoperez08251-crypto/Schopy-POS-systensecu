@@ -1,4 +1,4 @@
-import { Car, Pill, Shirt, ShoppingBasket, Store } from 'lucide-react';
+import { Car, Pill, Shirt, ShoppingBasket, Smartphone, Store } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
 /**
@@ -9,9 +9,9 @@ import type { LucideIcon } from 'lucide-react';
  * - Tipo nuevo: añade su id a `BusinessTypeId` y su entrada en `BUSINESS_TYPES`;
  *   aparece solo en la pantalla inicial y en Configuración.
  */
-export type BusinessFeature = 'mechanics';
+export type BusinessFeature = 'mechanics' | 'cellphoneRepairs';
 
-export type BusinessTypeId = 'repuestos' | 'farmacia' | 'ropa' | 'colmado' | 'general';
+export type BusinessTypeId = 'repuestos' | 'celulares' | 'farmacia' | 'ropa' | 'colmado' | 'general';
 
 export interface BusinessTypeConfig {
   id: BusinessTypeId;
@@ -49,6 +49,27 @@ export const BUSINESS_TYPES: Record<BusinessTypeId, BusinessTypeConfig> = {
       { category: 'Motor', keywords: ['bujia', 'piston', 'correa', 'valvula'] },
       { category: 'Líquidos y Lubricantes', keywords: ['aceite', 'refrigerante', 'anticongelante'] },
       { category: 'Eléctrico', keywords: ['foco', 'bateria', 'alternador', 'sensor'] },
+    ],
+  },
+  celulares: {
+    id: 'celulares',
+    label: 'Tienda de Celulares y Servicio Técnico',
+    description: 'Venta de celulares y accesorios, con reparación de equipos, tickets y códigos de barra.',
+    icon: Smartphone,
+    features: ['cellphoneRepairs'],
+    labels: {
+      product: 'Artículo',
+      productExample: 'Cargador USB-C 20W',
+      wholesalePrice: 'Mayorista / Revendedores',
+    },
+    defaultCategories: ['Celulares', 'Pantallas y Repuestos', 'Baterías', 'Cargadores y Cables', 'Fundas y Protectores', 'Audífonos', 'Accesorios', 'Servicio Técnico'],
+    categoryHints: [
+      { category: 'Celulares', keywords: ['iphone', 'galaxy', 'redmi', 'xiaomi', 'motorola', 'celular', 'telefono'] },
+      { category: 'Pantallas y Repuestos', keywords: ['pantalla', 'display', 'lcd', 'oled', 'tapa', 'flex', 'pin de carga'] },
+      { category: 'Baterías', keywords: ['bateria', 'battery'] },
+      { category: 'Cargadores y Cables', keywords: ['cargador', 'cable', 'adaptador', 'usb'] },
+      { category: 'Fundas y Protectores', keywords: ['funda', 'case', 'cover', 'protector', 'mica', 'cristal templado'] },
+      { category: 'Audífonos', keywords: ['audifono', 'airpods', 'auricular', 'bocina'] },
     ],
   },
   farmacia: {

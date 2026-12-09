@@ -11,6 +11,8 @@ interface BusinessContextType {
   isLoading: boolean;
   hasFeature: (feature: BusinessFeature) => boolean;
   setBusinessType: (id: BusinessTypeId) => void;
+  /** Aplica en pantalla un tipo ya guardado en la nube por la cuenta maestra (no escribe en Firestore). */
+  applyBusinessTypeLocally: (id: BusinessTypeId) => void;
 }
 
 const BusinessContext = createContext<BusinessContextType | null>(null);
@@ -68,6 +70,12 @@ export const BusinessProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       .catch(error => console.error('Error guardando el tipo de negocio:', error));
   }, [companyId]);
 
+  const applyBusinessTypeLocally = useCallback((id: BusinessTypeId) => {
+    if (!companyId) return;
+    setType(id);
+    localStorage.setItem(getCacheKey(companyId), id);
+  }, [companyId]);
+
   const value = useMemo<BusinessContextType>(() => {
     const config = BUSINESS_TYPES[businessType ?? 'general'];
     return {
@@ -76,8 +84,9 @@ export const BusinessProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       isLoading: Boolean(companyId) && loadedCompanyId !== companyId,
       hasFeature: feature => config.features.includes(feature),
       setBusinessType,
+      applyBusinessTypeLocally,
     };
-  }, [businessType, companyId, loadedCompanyId, setBusinessType]);
+  }, [businessType, companyId, loadedCompanyId, setBusinessType, applyBusinessTypeLocally]);
 
   return <BusinessContext.Provider value={value}>{children}</BusinessContext.Provider>;
 };

@@ -1,0 +1,278 @@
+/* ==========================================================================
+   Tema Navideño "Felices Fiestas" · Schopy POS v2.0
+   Solo aplica cuando <body> tiene la clase .theme-christmas.
+   Fiel a las maquetas aprobadas: Caligrafía Dorada, guirnalda de luces
+   arqueadas, pino en logo, montículo de nieve, bordes escarchados en KPIs,
+   botones festivos rojo-dorado y adornos de cristal 3D flotantes.
+   ========================================================================== */
+
+.seasonal-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 40; /* por debajo de modales (>=1000) y toasts */
+  overflow: hidden;
+}
+
+.seasonal-snow {
+  position: absolute;
+  inset: 0;
+}
+
+/* Ocultar decoración al imprimir o mientras hay un modal de cobro abierto */
+@media print {
+  .seasonal-layer,
+  .seasonal-garland-wrap,
+  .golden-greeting,
+  .sidebar-pine-sprig,
+  .sidebar-snow-drift {
+    display: none !important;
+  }
+}
+
+body.theme-christmas:has(.checkout-modal-overlay) .seasonal-layer {
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+/* ── Adornos 3D SVG flotantes en los bordes vacíos ───────────────────────── */
+.seasonal-float-item {
+  position: fixed;
+  pointer-events: none;
+  filter: drop-shadow(0 8px 16px rgba(0, 0, 0, 0.35));
+  animation: seasonalFloat 6.2s ease-in-out infinite;
+  opacity: 0.92;
+}
+
+.seasonal-float--tl {
+  top: 25vh;
+  left: 242px;
+  animation-delay: -0.4s;
+}
+
+.seasonal-float--bl {
+  bottom: 12vh;
+  left: 244px;
+  animation-delay: -2.2s;
+}
+
+.seasonal-float--tr {
+  top: 17vh;
+  right: 8px;
+  animation-delay: -1.4s;
+}
+
+.seasonal-float--mr {
+  top: 46vh;
+  right: 6px;
+  animation-delay: -3.6s;
+}
+
+.seasonal-float--br {
+  bottom: 14px;
+  right: 12px;
+  animation-delay: -4.4s;
+}
+
+@media (max-width: 1180px) {
+  .seasonal-float--tl,
+  .seasonal-float--bl {
+    left: 6px;
+  }
+}
+
+@keyframes seasonalFloat {
+  0%, 100% {
+    transform: translateY(0) rotate(-3deg);
+  }
+  50% {
+    transform: translateY(-10px) rotate(3deg);
+  }
+}
+
+/* ── Caligrafía Dorada (Concepto 1) ──────────────────────────────────────── */
+.golden-greeting {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  user-select: none;
+  pointer-events: none;
+  margin-left: 6px;
+  margin-top: -6px;
+  margin-bottom: -10px;
+}
+
+.golden-greeting--hero {
+  margin: 10px auto 4px;
+  justify-content: center;
+}
+
+.golden-script-text {
+  font-family: 'Great Vibes', 'Brush Script MT', 'Segoe Script', Georgia, cursive;
+  font-size: 46px;
+  font-weight: 400;
+  letter-spacing: 0.5px;
+}
+
+body:not(.dark-mode) .golden-script-text {
+  stroke: #5C3806;
+  stroke-width: 1.3;
+}
+
+.golden-bauble {
+  transform-box: fill-box;
+  transform-origin: 50% 0%;
+  animation: goldenSway 4.8s ease-in-out infinite;
+}
+
+.golden-bauble--right {
+  animation-delay: -2.4s;
+}
+
+.golden-micro-bulb {
+  animation: seasonalTwinkle 2.2s ease-in-out infinite;
+}
+
+.golden-sparkle {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: sparklePulse 2.8s ease-in-out infinite;
+}
+
+@keyframes goldenSway {
+  0%, 100% { transform: rotate(-4deg); }
+  50% { transform: rotate(4deg); }
+}
+
+@keyframes sparklePulse {
+  0%, 100% { opacity: 0.95; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.72); }
+}
+
+/* ── Guirnalda de luces colgantes bajo la barra superior ─────────────────── */
+.seasonal-garland-wrap {
+  width: 100%;
+  height: 30px;
+  margin: -22px 0 10px;
+  pointer-events: none;
+  overflow: visible;
+  position: relative;
+  z-index: 25;
+}
+
+.seasonal-garland-svg {
+  width: 100%;
+  height: 32px;
+  display: block;
+  overflow: visible;
+}
+
+.garland-bulb {
+  animation: seasonalTwinkle 2.5s ease-in-out infinite;
+}
+
+@keyframes seasonalTwinkle {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.42; }
+}
+
+/* ── Barra lateral: tarjeta logo + ramita de pino + montículo de nieve ───── */
+body.theme-christmas .sidebar {
+  position: relative;
+}
+
+body.theme-christmas .sidebar-brand-box {
+  position: relative;
+  padding: 12px 12px;
+  margin: -6px -6px 24px -6px;
+  border-radius: 14px;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.055), rgba(15, 23, 42, 0.25));
+  border: 1px solid rgba(186, 230, 253, 0.22);
+  box-shadow: inset 0 1px 0 rgba(224, 242, 254, 0.25), 0 8px 20px rgba(0, 0, 0, 0.2);
+}
+
+body.theme-christmas:not(.dark-mode) .sidebar-brand-box {
+  background: linear-gradient(155deg, rgba(240, 249, 255, 0.95), rgba(226, 232, 240, 0.55));
+  border-color: rgba(14, 116, 144, 0.22);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+}
+
+.sidebar-pine-sprig {
+  position: absolute;
+  top: -10px;
+  right: -10px;
+  pointer-events: none;
+  z-index: 3;
+  filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.35));
+}
+
+.sidebar-snow-drift {
+  position: sticky;
+  bottom: -24px;
+  left: 0;
+  margin: 10px -24px -24px;
+  line-height: 0;
+  pointer-events: none;
+  z-index: 4;
+  opacity: 0.92;
+  filter: drop-shadow(0 -3px 8px rgba(186, 230, 253, 0.28));
+}
+
+body.theme-christmas:not(.dark-mode) .sidebar-snow-drift {
+  opacity: 0.78;
+  filter: drop-shadow(0 -2px 5px rgba(148, 163, 184, 0.35));
+}
+
+/* ── Tarjetas y KPIs con escarcha luminosa superior (como en la maqueta) ─── */
+body.theme-christmas .card {
+  position: relative;
+  border-color: rgba(186, 230, 253, 0.24);
+  box-shadow:
+    inset 0 1px 0 rgba(224, 242, 254, 0.34),
+    var(--shadow-sm, 0 2px 6px rgba(0, 0, 0, 0.08));
+}
+
+body.theme-christmas.dark-mode .card {
+  border-color: rgba(186, 230, 253, 0.22);
+  box-shadow:
+    inset 0 1px 0 rgba(224, 242, 254, 0.45),
+    inset 0 16px 26px -18px rgba(186, 230, 253, 0.32),
+    0 6px 20px rgba(0, 0, 0, 0.36);
+}
+
+body.theme-christmas.dark-mode .metrics-row .card {
+  border-top-color: rgba(224, 242, 254, 0.58);
+  box-shadow:
+    inset 0 2px 0 rgba(240, 249, 255, 0.75),
+    inset 0 22px 30px -16px rgba(186, 230, 253, 0.42),
+    0 0 20px rgba(125, 211, 252, 0.14),
+    0 8px 24px rgba(0, 0, 0, 0.42);
+}
+
+/* ── Botones festivos: Cobrar (POS) y PDF (Dashboard) rojo → dorado ──────── */
+body.theme-christmas [data-checkout-btn='true']:not(:disabled),
+body.theme-christmas .container-dl .label {
+  background: linear-gradient(95deg, #881337 0%, #B91C1C 36%, #D97706 78%, #FBBF24 100%) !important;
+  border: 1px solid rgba(253, 224, 71, 0.42) !important;
+  color: #FFFFFF !important;
+  box-shadow:
+    0 8px 22px rgba(220, 38, 38, 0.34),
+    0 0 18px rgba(245, 158, 11, 0.22),
+    inset 0 1px 0 rgba(254, 240, 138, 0.45) !important;
+}
+
+body.theme-christmas [data-excel-btn='true']:not(:disabled) {
+  border-color: rgba(52, 211, 153, 0.65) !important;
+  box-shadow:
+    0 0 16px rgba(16, 185, 129, 0.2),
+    inset 0 1px 0 rgba(186, 230, 253, 0.3) !important;
+}
+
+/* ── Respetar preferencia "Reducir animaciones" ──────────────────────────── */
+body.reduce-motion .seasonal-float-item,
+body.reduce-motion .golden-bauble,
+body.reduce-motion .golden-micro-bulb,
+body.reduce-motion .golden-sparkle,
+body.reduce-motion .garland-bulb {
+  animation: none !important;
+}

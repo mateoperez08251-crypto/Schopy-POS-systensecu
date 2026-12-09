@@ -1,0 +1,155 @@
+/* =====================================================================
+   SCHOPY // CONTROL · Capa "Táctico Navideño" (Fiel a la maqueta aprobada)
+   - Tira de luces LED arqueadas multicolores en el borde superior
+   - Nieve esculpida con carámbanos (icicles) en esquinas y borde superior
+     de las tarjetas .tac-frame
+   - Par de esferas de cristal 3D SVG (cian escarchado + obsidiana dorada)
+   - Badge escarchado TEMPORADA NAVIDEÑA + nieve con copos cristalinos
+   ===================================================================== */
+
+body.sa-xmas {
+  --xmas-red: #F43F5E;
+  --xmas-gold: #FBBF24;
+  --xmas-ice: rgba(224, 244, 255, 0.92);
+  --xmas-ice-soft: rgba(186, 230, 253, 0.28);
+}
+
+body.sa-xmas.light-mode {
+  --xmas-red: #E11D48;
+  --xmas-gold: #D97706;
+  --xmas-ice: rgba(14, 116, 144, 0.45);
+  --xmas-ice-soft: rgba(8, 145, 178, 0.14);
+}
+
+/* ---------- Nieve (canvas) ---------- */
+.sa-xmas-snow {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 35;
+}
+
+/* ---------- Guirnalda LED arqueada sobre el borde superior ---------- */
+.sa-xmas-garland {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 26px;
+  pointer-events: none;
+  z-index: 45;
+  overflow: visible;
+}
+
+.sa-xmas-bulb {
+  animation: saBulbTwinkle 2.4s ease-in-out infinite;
+}
+
+@keyframes saBulbTwinkle {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+/* ---------- Escarcha + nieve esculpida con carámbanos en .tac-frame ---------- */
+body.sa-xmas .tac-frame {
+  position: relative;
+  border-top-color: rgba(186, 230, 253, 0.48);
+  box-shadow:
+    inset 0 1px 0 rgba(240, 249, 255, 0.55),
+    inset 0 18px 24px -18px rgba(186, 230, 253, 0.34),
+    0 8px 24px rgba(0, 0, 0, 0.32);
+}
+
+/* Capas de nieve y carámbanos SVG en la esquina izquierda y derecha superior */
+body.sa-xmas .tac-frame::before {
+  content: "";
+  position: absolute;
+  top: -3px;
+  left: -1px;
+  width: 180px;
+  height: 22px;
+  pointer-events: none;
+  z-index: 3;
+  background-repeat: no-repeat;
+  background-size: 180px 22px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 180 22'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%23FFFFFF'/%3E%3Cstop offset='65%25' stop-color='%23E0F2FE'/%3E%3Cstop offset='100%25' stop-color='%237DD3FC' stop-opacity='0.75'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0,3 Q18,0 44,2 Q76,4 114,3 Q146,2 178,3 Q166,6 150,5 Q138,7 132,12 Q128,6 116,6 Q104,7 98,13 Q93,6 80,6 Q68,8 62,16 Q56,8 44,8 Q34,11 28,19 Q23,10 14,11 Q8,13 4,21 L0,14 Z' fill='url(%23g)'/%3E%3C/svg%3E");
+  filter: drop-shadow(0 2px 5px rgba(125, 211, 252, 0.45));
+}
+
+body.sa-xmas .tac-frame::after {
+  content: "";
+  position: absolute;
+  top: -3px;
+  right: -1px;
+  width: 180px;
+  height: 22px;
+  pointer-events: none;
+  z-index: 3;
+  transform: scaleX(-1);
+  background-repeat: no-repeat;
+  background-size: 180px 22px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 180 22'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%23FFFFFF'/%3E%3Cstop offset='65%25' stop-color='%23E0F2FE'/%3E%3Cstop offset='100%25' stop-color='%237DD3FC' stop-opacity='0.75'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0,3 Q18,0 44,2 Q76,4 114,3 Q146,2 178,3 Q166,6 150,5 Q138,7 132,12 Q128,6 116,6 Q104,7 98,13 Q93,6 80,6 Q68,8 62,16 Q56,8 44,8 Q34,11 28,19 Q23,10 14,11 Q8,13 4,21 L0,14 Z' fill='url(%23g)'/%3E%3C/svg%3E");
+  filter: drop-shadow(0 2px 5px rgba(125, 211, 252, 0.45));
+}
+
+body.sa-xmas.light-mode .tac-frame::before,
+body.sa-xmas.light-mode .tac-frame::after {
+  opacity: 0.72;
+  filter: drop-shadow(0 2px 4px rgba(14, 116, 144, 0.35));
+}
+
+/* ---------- Badge cristalino de temporada ---------- */
+.sa-xmas-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  color: #E0F2FE;
+  background: linear-gradient(135deg, rgba(186, 230, 253, 0.24), rgba(6, 182, 212, 0.14));
+  border: 1px solid rgba(186, 230, 253, 0.62);
+  box-shadow:
+    0 0 16px rgba(34, 211, 238, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+body.sa-xmas.light-mode .sa-xmas-badge {
+  color: #0E7490;
+  background: linear-gradient(135deg, rgba(224, 242, 254, 0.95), rgba(186, 230, 253, 0.75));
+  border-color: rgba(8, 145, 178, 0.5);
+}
+
+/* ---------- Par de esferas de cristal 3D flotantes ---------- */
+.sa-xmas-bauble-pair {
+  position: fixed;
+  right: 26px;
+  bottom: 22px;
+  pointer-events: none;
+  z-index: 34;
+  filter: drop-shadow(0 12px 22px rgba(0, 0, 0, 0.45));
+  animation: saXmasFloat 6.4s ease-in-out infinite;
+  opacity: 0.94;
+}
+
+@keyframes saXmasFloat {
+  0%, 100% { transform: translateY(0) rotate(-2deg); }
+  50% { transform: translateY(-9px) rotate(2deg); }
+}
+
+@media (max-width: 900px) {
+  .sa-xmas-bauble-pair { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sa-xmas-bulb,
+  .sa-xmas-bauble-pair {
+    animation: none;
+  }
+}

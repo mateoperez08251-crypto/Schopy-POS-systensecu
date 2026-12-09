@@ -33,7 +33,10 @@ export const addReceivingLocal = async (companyId: string, receiving: Omit<Recei
   const newId = Date.now().toString() + Math.random().toString(36).substr(2, 9);
   const docRef = doc(db, COLLECTION_NAME, newId);
   const newReceiving = { ...receiving, companyId, id: newId };
-  await setDoc(docRef, newReceiving);
+  // Sin internet la promesa no se resuelve hasta reconectar; la escritura ya quedó en cola local.
+  const write = setDoc(docRef, newReceiving);
+  write.catch(err => console.error('Error sincronizando recepción:', err));
+  await Promise.race([write, new Promise<void>(resolve => setTimeout(resolve, 4000))]);
   return newReceiving;
 };
 

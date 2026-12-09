@@ -6,7 +6,7 @@ import Animated, { FadeInDown, FadeInUp, Layout } from 'react-native-reanimated'
 import { LineChart, BarChart, PieChart } from 'react-native-chart-kit';
 import { useTheme } from '../../context/ThemeContext';
 import { useAuth } from '../../context/AuthContext';
-import { collection, query, orderBy, limit, onSnapshot } from 'firebase/firestore';
+import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { db } from '../../firebase/config';
 
 const { width } = Dimensions.get('window');
@@ -34,15 +34,25 @@ export default function DashboardScreen() {
   const [monthlyData, setMonthlyData] = useState(fallbackMonthly);
 
   useEffect(() => {
-    // Escuchar la colección 'sales' de Firebase
-    const q = query(collection(db, 'sales'), orderBy('timestamp', 'desc'), limit(100));
-    
+    if (!user?.uid) return;
+    // Solo las ventas de ESTA empresa (las reglas de seguridad rechazan cualquier otra consulta).
+    // Se ordena en el teléfono para no requerir un índice compuesto en Firestore.
+    const q = query(collection(db, 'sales'), where('companyId', '==', user.uid));
+
     const unsubscribe = onSnapshot(q, (snapshot) => {
       let sumSales = 0;
       let count = 0;
       let categories: Record<string, number> = { 'Tecnología': 0, 'Muebles': 0, 'Oficina': 0, 'Otros': 0 };
 
-      snapshot.forEach((doc) => {
+      const saleTime = (d: any) => {
+        const t = d.timestamp?.toDate ? d.timestamp.toDate() : new Date(d.createdAt || d.date || 0);
+        return isNaN(t.getTime()) ? 0 : t.getTime();
+      };
+      const latest = [...snapshot.docs]
+        .sort((a, b) => saleTime(b.data()) - saleTime(a.data()))
+        .slice(0, 100);
+
+      latest.forEach((doc) => {
         const data = doc.data();
         if (data.total) {
           sumSales += data.total;
@@ -77,7 +87,7 @@ export default function DashboardScreen() {
     });
     
     return () => unsubscribe();
-  }, []);
+  }, [user?.uid]);
 
   const formatMoney = (amount: number) => {
     if (amount >= 1000000) return `$ ${(amount / 1000000).toFixed(2)}M`;

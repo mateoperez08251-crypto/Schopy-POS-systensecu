@@ -1,6 +1,6 @@
 import React, { useState, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Upload, Download, Save, Trash2, FileSpreadsheet } from 'lucide-react';
+import { X, Upload, Download, Save, Trash2, FileSpreadsheet, CheckCircle2 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { useBusiness } from '../../context/BusinessContext';
 
@@ -13,11 +13,13 @@ interface ImportExcelModalProps {
 const ImportExcelModal: React.FC<ImportExcelModalProps> = ({ isOpen, onClose, onSaveBatch }) => {
   const [parsedData, setParsedData] = useState<any[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [templateNotice, setTemplateNotice] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // Los hooks deben llamarse SIEMPRE antes de cualquier return; si no, React se cae
+  // con "Rendered more hooks than during the previous render" al abrir el modal.
+  const { config } = useBusiness();
 
   if (!isOpen) return null;
-
-  const { config } = useBusiness();
 
   const handleDownloadTemplate = () => {
     const template = [
@@ -39,43 +41,88 @@ const ImportExcelModal: React.FC<ImportExcelModalProps> = ({ isOpen, onClose, on
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Plantilla Inventario");
     XLSX.writeFile(wb, "Plantilla_Schopy.xlsx");
+    setTemplateNotice(true);
+    setTimeout(() => setTemplateNotice(false), 4000);
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    // Quita tildes, mayúsculas, guiones bajos y espacios extra: "Precio_Venta" -> "precio venta"
+    const normalize = (s: any) => String(s ?? '')
+      .normalize('NFD').replace(/[̀-ͯ]/g, '')
+      .toLowerCase().replace(/[_\-.]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+    // Convierte "1,500.50", "RD$ 300", "300,5" o celdas numéricas a número
+    const toNumber = (v: any): number => {
+      if (typeof v === 'number') return isNaN(v) ? 0 : v;
+      let s = String(v ?? '').replace(/[^\d.,-]/g, '');
+      if (!s) return 0;
+      if (s.includes(',') && s.includes('.')) {
+        s = s.lastIndexOf(',') > s.lastIndexOf('.') ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
+      } else if (s.includes(',')) {
+        // "1,500" (miles) vs "300,5" (decimal)
+        s = /,\d{3}$/.test(s) ? s.replace(/,/g, '') : s.replace(',', '.');
+      }
+      const n = parseFloat(s);
+      return isNaN(n) ? 0 : n;
+    };
+
     const reader = new FileReader();
+    reader.onerror = () => alert("No se pudo leer el archivo. Verifica que no esté abierto en otro programa.");
     reader.onload = (evt) => {
       try {
-        const bstr = evt.target?.result;
-        const wb = XLSX.read(bstr, { type: 'binary' });
+        const buffer = evt.target?.result as ArrayBuffer;
+        const wb = XLSX.read(new Uint8Array(buffer), { type: 'array' });
         const wsname = wb.SheetNames[0];
-        const ws = wb.Sheets[wsname];
-        const data = XLSX.utils.sheet_to_json(ws);
-        const getVal = (row: any, possibleKeys: string[]) => {
-          const keys = Object.keys(row);
-          for (const pk of possibleKeys) {
-            const foundKey = keys.find(k => k.toLowerCase().includes(pk.toLowerCase()));
-            if (foundKey) return row[foundKey];
+        const ws = wsname ? wb.Sheets[wsname] : undefined;
+        if (!ws) {
+          alert("El archivo no tiene hojas con datos.");
+          return;
+        }
+        // raw: false entrega el texto tal como se ve (códigos largos no salen como 7.5E+12)
+        const data = XLSX.utils.sheet_to_json<Record<string, any>>(ws, { defval: '', raw: false });
+        if (data.length === 0) {
+          alert("El archivo está vacío o la primera fila no tiene encabezados.");
+          return;
+        }
+
+        // Primero busca coincidencia exacta del encabezado y luego parcial,
+        // para que "precio" no tome "Precio Frecuente" en vez de "Precio Venta".
+        const getVal = (row: Record<string, any>, possibleKeys: string[]) => {
+          const keys = Object.keys(row).map(k => ({ raw: k, norm: normalize(k) }));
+          const wanted = possibleKeys.map(normalize);
+          for (const pk of wanted) {
+            const exact = keys.find(k => k.norm === pk);
+            if (exact) return row[exact.raw];
+          }
+          for (const pk of wanted) {
+            const partial = keys.find(k => k.norm.includes(pk));
+            if (partial) return row[partial.raw];
           }
           return '';
         };
 
-        const mappedData = data.map((row: any, index: number) => ({
+        const mappedData = data.map((row, index) => ({
           _id: `temp-${index}`,
-          code: getVal(row, ['código', 'codigo', 'sku', 'code']) || '',
-          name: getVal(row, ['nombre', 'producto', 'artículo', 'articulo', 'descripción', 'descripcion', 'name']) || '',
-          category: getVal(row, ['categoría', 'categoria', 'category', 'familia']) || 'General',
-          supplier: getVal(row, ['proveedor', 'suplidor', 'supplier', 'marca']) || '',
-          costPrice: parseFloat(getVal(row, ['costo', 'cost', 'precio de compra', 'precio compra'])) || 0,
-          price: parseFloat(getVal(row, ['precio de venta', 'precio venta', 'precio', 'price'])) || 0,
-          priceFrequent: parseFloat(getVal(row, ['precio frecuente', 'frecuente', 'precio_frecuente'])) || 0,
-          priceWholesale: parseFloat(getVal(row, ['precio mayorista', 'mayorista', 'precio_mayorista', 'al por mayor'])) || 0,
-          stock: parseInt(getVal(row, ['stock', 'cantidad', 'inventario', 'qty'])) || 0,
-          location: getVal(row, ['ubicación', 'ubicacion', 'location', 'estante', 'pasillo']) || '',
+          code: String(getVal(row, ['codigo', 'sku', 'code', 'codigo de barras']) ?? '').trim(),
+          name: String(getVal(row, ['nombre', 'producto', 'articulo', 'descripcion', 'name']) ?? '').trim(),
+          category: String(getVal(row, ['categoria', 'category', 'familia']) || 'General').trim(),
+          supplier: String(getVal(row, ['proveedor', 'suplidor', 'supplier', 'marca']) ?? '').trim(),
+          costPrice: toNumber(getVal(row, ['costo', 'cost', 'precio de compra', 'precio compra'])),
+          price: toNumber(getVal(row, ['precio venta', 'precio de venta', 'precio', 'price'])),
+          priceFrequent: toNumber(getVal(row, ['precio frecuente', 'frecuente'])),
+          priceWholesale: toNumber(getVal(row, ['precio mayorista', 'mayorista', 'al por mayor'])),
+          stock: Math.max(0, Math.round(toNumber(getVal(row, ['stock', 'cantidad', 'inventario', 'qty'])))),
+          location: String(getVal(row, ['ubicacion', 'location', 'estante', 'pasillo']) ?? '').trim(),
           minStock: 5
-        }));
+        })).filter(item => item.name || item.code);
+
+        if (mappedData.length === 0) {
+          alert("No se encontraron productos. Revisa que la primera fila tenga los encabezados (Código, Nombre, Precio_Venta, Stock...).");
+          return;
+        }
 
         setParsedData(mappedData);
       } catch (error) {
@@ -83,7 +130,7 @@ const ImportExcelModal: React.FC<ImportExcelModalProps> = ({ isOpen, onClose, on
         alert("Error al leer el archivo Excel. Asegúrate de usar la plantilla correcta.");
       }
     };
-    reader.readAsBinaryString(file);
+    reader.readAsArrayBuffer(file);
     
     // reset input so the same file can be uploaded again if needed
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -233,6 +280,34 @@ const ImportExcelModal: React.FC<ImportExcelModalProps> = ({ isOpen, onClose, on
           </div>
         )}
       </div>
+
+      {templateNotice && (
+        <div
+          style={{
+            position: 'fixed',
+            bottom: 30,
+            right: 30,
+            background: 'var(--bg-card)',
+            color: 'var(--text-primary)',
+            border: '1px solid var(--accent-success)',
+            padding: '14px 20px',
+            borderRadius: '14px',
+            zIndex: 10001,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '12px',
+            boxShadow: 'var(--shadow-lg)',
+            animation: 'popIn 0.3s ease-out',
+          }}
+        >
+          <CheckCircle2 size={18} color="var(--accent-success)" />
+          <div>
+            <div style={{ fontSize: '0.9rem', fontWeight: 700 }}>Plantilla Excel descargada</div>
+            <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>Plantilla_Schopy.xlsx guardada en tu PC</div>
+          </div>
+          <X size={16} style={{ cursor: 'pointer', color: 'var(--text-muted)' }} onClick={() => setTemplateNotice(false)} />
+        </div>
+      )}
     </div>,
     document.body
   );

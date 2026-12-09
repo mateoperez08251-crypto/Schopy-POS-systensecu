@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { 
   BarChart2, MoreHorizontal, ArrowUpRight, ArrowDownRight,
-  SlidersHorizontal, Info, CheckCircle2,
+  Info, CheckCircle2, FileSpreadsheet, FolderOpen,
   X
 } from 'lucide-react';
 import { 
@@ -14,6 +14,36 @@ import autoTable from 'jspdf-autotable';
 import { useDashboardData, TimeFilter } from '../hooks/useDashboardData';
 import { useAuth } from '../context/AuthContext';
 import { useBusiness } from '../context/BusinessContext';
+import { loadPdfLogoAsset } from '../utils/storeLogo';
+import ExcelExportModal, { type ExcelReportOption } from '../components/excel/ExcelExportModal';
+import type { DashboardReportId, ExcelDeliveryMode, ExcelStyleMode } from '../utils/excelExportPro';
+import {
+  openDataFolderInExplorer,
+  revealFileInExplorer,
+  saveExportedFileToDisk,
+  type ExportSubfolder,
+} from '../services/diskStorage';
+
+const DASHBOARD_EXCEL_REPORTS: ExcelReportOption[] = [
+  {
+    id: 'dash_resumen',
+    label: 'Resumen Ejecutivo y KPIs',
+    description: 'Facturas, ingresos totales, subtotal neto, ITBIS, costos, ganancia neta, crédito pendiente y gráfica de barras.',
+    defaultExecutive: true,
+  },
+  {
+    id: 'dash_financiero',
+    label: 'Estado Financiero por Período',
+    description: 'Desglose mensual/periódico con ingresos, costos, ganancia neta y margen porcentual real (sin recortes).',
+    defaultExecutive: true,
+  },
+  {
+    id: 'dash_productos_pagos',
+    label: 'Top Productos y Métodos de Pago',
+    description: 'Ranking de productos más vendidos (con descuentos aplicados) y distribución por método de pago.',
+    defaultExecutive: false,
+  },
+];
 
 const Dashboard = () => {
   const [timeFilter, setTimeFilter] = useState<TimeFilter>('1 A');
@@ -24,12 +54,67 @@ const Dashboard = () => {
   const navigate = useNavigate();
   
   // Estados para las interacciones
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ title: string; detail?: string; savedPath?: string | null; subfolder?: ExportSubfolder } | null>(null);
+  const [isExportingExcel, setIsExportingExcel] = useState(false);
+  const [isExcelModalOpen, setIsExcelModalOpen] = useState(false);
 
+  const showToast = (message: string, detail?: string, savedPath?: string | null, subfolder?: ExportSubfolder) => {
+    setToast({ title: message, detail, savedPath, subfolder });
+    setTimeout(() => setToast(null), 6500);
+  };
 
-  const showToast = (message: string) => {
-    setToast(message);
-    setTimeout(() => setToast(null), 3000);
+  const getPeriodLabel = () => {
+    if (timeFilter === '1 D') return 'Diario';
+    if (timeFilter === '1 S') return 'Semanal';
+    if (timeFilter === '1 M') return 'Mensual';
+    if (timeFilter === '6 M') return 'Semestral';
+    if (timeFilter === '1 A') return 'Anual';
+    return 'Histórico Completo';
+  };
+
+  const handleConfirmExportExcel = async (excelConfig: {
+    style: ExcelStyleMode;
+    delivery: ExcelDeliveryMode;
+    reports: string[];
+    includeBarChart: boolean;
+  }) => {
+    if (isExportingExcel) return;
+    setIsExportingExcel(true);
+    try {
+      const { exportDashboardExcelPro } = await import('../utils/excelExportPro');
+      const res = await exportDashboardExcelPro(
+        data,
+        getPeriodLabel(),
+        {
+          companyName: userData?.companyName,
+          taxId: userData?.taxId,
+          currency: userData?.currency || '$',
+          generatedBy: userData?.name,
+          logoUrl: userData?.logoUrl,
+        },
+        {
+          style: excelConfig.style,
+          delivery: excelConfig.delivery,
+          reports: excelConfig.reports as DashboardReportId[],
+          includeBarChart: excelConfig.includeBarChart,
+        }
+      );
+      const countFiles = res.files.length;
+      const modeLabel = excelConfig.style === 'ejecutivo' ? 'Ejecutivo' : 'Completo';
+      showToast(
+        countFiles > 1 ? `${countFiles} archivos Excel generados` : `Excel ${modeLabel} generado`,
+        countFiles > 1
+          ? `Guardados en Documentos\\SchopyPOS\\Reportes_Excel (${res.files.map((f) => f.fileName).join(', ')})`
+          : `${res.fileName} · ${excelConfig.reports.length} reporte(s)`,
+        res.savedPath,
+        'Reportes_Excel'
+      );
+    } catch (err) {
+      console.error('Error exportando Dashboard a Excel:', err);
+      showToast('Error al exportar Excel', 'Intenta nuevamente en unos segundos.');
+    } finally {
+      setIsExportingExcel(false);
+    }
   };
 
   const handleExport = async () => {
@@ -43,21 +128,25 @@ const Dashboard = () => {
     const pageWidth = doc.internal.pageSize.width;
     const pageHeight = doc.internal.pageSize.height;
     
-    // Cargar logo
-    const img = new Image();
-    img.src = '/app-icon.png';
-    await new Promise((resolve) => {
-      img.onload = resolve;
-      img.onerror = resolve;
-    });
+    // Cargar logo global de la tienda (con fallback a /app-icon.png)
+    const logoAsset = await loadPdfLogoAsset(userData?.logoUrl, 18, 18);
     
     // --- FUNCIÓN DE CABECERA Y PIE DE PÁGINA GLOBAL ---
     const addHeaderFooter = (data: any) => {
       // Cabecera en todas las páginas
-      try {
-        doc.addImage(img, 'PNG', 14, 10, 18, 18);
-      } catch (e) {
-        console.error(e);
+      if (logoAsset) {
+        try {
+          doc.addImage(
+            logoAsset.img,
+            logoAsset.format,
+            14 + logoAsset.offsetX,
+            10 + logoAsset.offsetY,
+            logoAsset.drawW,
+            logoAsset.drawH
+          );
+        } catch (e) {
+          console.error(e);
+        }
       }
       
       doc.setTextColor(0, 0, 0);
@@ -139,26 +228,36 @@ const Dashboard = () => {
     doc.setFont('helvetica', 'bold');
     doc.text(`2. ESTADO FINANCIERO ${tipoReporte.toUpperCase()}`, 14, startY);
     
+    const currencySymbol = userData?.currency || '$';
     let totalIngresos = 0;
     let totalCostos = 0;
     let totalGanancias = 0;
 
-    // Filtrar los datos en base al timeFilter (Simulación)
-    let financialData = data.financials;
-    if (timeFilter === '1 D' || timeFilter === '1 S') financialData = [data.financials[data.financials.length - 1]];
-    if (timeFilter === '1 M') financialData = [data.financials[data.financials.length - 1]];
-    if (timeFilter === '6 M') financialData = data.financials.slice(-6);
+    // Usar los datos financieros ya filtrados por el período seleccionado (sin romper si está vacío)
+    const financialData = Array.isArray(data.financials) ? data.financials.filter(Boolean) : [];
 
     const bodyFinancials = financialData.map(f => {
-      const margen = f.ingresos > 0 ? ((f.ganancia / f.ingresos) * 100).toFixed(1) : '0';
-      totalIngresos += f.ingresos;
-      totalCostos += f.costos;
-      totalGanancias += f.ganancia;
-      return [f.name, `$${f.ingresos.toLocaleString()}`, `$${f.costos.toLocaleString()}`, `$${f.ganancia.toLocaleString()}`, `${margen}%`];
+      const margen = f.ingresos > 0 ? ((f.ganancia / f.ingresos) * 100).toFixed(1) : '0.0';
+      totalIngresos += Number(f.ingresos) || 0;
+      totalCostos += Number(f.costos) || 0;
+      totalGanancias += Number(f.ganancia) || 0;
+      return [
+        f.name,
+        `${currencySymbol}${(Number(f.ingresos) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+        `${currencySymbol}${(Number(f.costos) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+        `${currencySymbol}${(Number(f.ganancia) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+        `${margen}%`,
+      ];
     });
 
-    const margenTotal = totalIngresos > 0 ? ((totalGanancias / totalIngresos) * 100).toFixed(1) : '0';
-    bodyFinancials.push(['TOTAL ACUMULADO', `$${totalIngresos.toLocaleString()}`, `$${totalCostos.toLocaleString()}`, `$${totalGanancias.toLocaleString()}`, `${margenTotal}%`]);
+    const margenTotal = totalIngresos > 0 ? ((totalGanancias / totalIngresos) * 100).toFixed(1) : '0.0';
+    bodyFinancials.push([
+      'TOTAL ACUMULADO',
+      `${currencySymbol}${totalIngresos.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+      `${currencySymbol}${totalCostos.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+      `${currencySymbol}${totalGanancias.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+      `${margenTotal}%`,
+    ]);
 
     autoTable(doc, {
       startY: startY + 4,
@@ -192,8 +291,14 @@ const Dashboard = () => {
     doc.text('3. TOP 5 PRODUCTOS MÁS VENDIDOS', 14, startY);
     
     const bodyProducts = data.topProducts.map((p, index) => {
-      const avgPrice = p.sold > 0 ? (p.revenue / p.sold).toFixed(2) : '0';
-      return [`#${index + 1}`, p.name, p.sold.toString(), `$${p.revenue.toLocaleString()}`, `$${avgPrice}`];
+      const avgPrice = p.sold > 0 ? (p.revenue / p.sold).toFixed(2) : '0.00';
+      return [
+        `#${index + 1}`,
+        p.name,
+        p.sold.toString(),
+        `${currencySymbol}${p.revenue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+        `${currencySymbol}${avgPrice}`,
+      ];
     });
 
     autoTable(doc, {
@@ -246,9 +351,20 @@ const Dashboard = () => {
     doc.text('*** Fin del Reporte ***', pageWidth / 2, startY, { align: 'center' });
     doc.text('Este documento fue generado automáticamente por el sistema de inteligencia artificial de Schopy POS.', pageWidth / 2, startY + 6, { align: 'center' });
 
-    // Guardar
-    doc.save(`Reporte_Ejecutivo_Schopy_${now.toISOString().split('T')[0]}.pdf`);
-    setTimeout(() => showToast("Reporte PDF profesional descargado"), 500);
+    // Guardar físicamente en Documentos\SchopyPOS\Reportes_PDF\ (con fallback web)
+    const pdfFileName = `Reporte_Ejecutivo_Schopy_${now.toISOString().split('T')[0]}.pdf`;
+    const pdfRes = await saveExportedFileToDisk(
+      'Reportes_PDF',
+      pdfFileName,
+      doc.output('arraybuffer'),
+      'application/pdf'
+    );
+    showToast(
+      'Reporte PDF profesional guardado',
+      pdfRes.savedPath ? `Guardado en Documentos\\SchopyPOS\\Reportes_PDF\\${pdfFileName}` : pdfFileName,
+      pdfRes.savedPath,
+      'Reportes_PDF'
+    );
   };
 
   if (loading) {
@@ -280,10 +396,44 @@ const Dashboard = () => {
 
       {/* Toast Notification */}
       {toast && (
-        <div style={{ position: 'fixed', bottom: 30, right: 30, background: 'var(--text-primary)', color: 'white', padding: '12px 24px', borderRadius: '8px', zIndex: 1000, display: 'flex', alignItems: 'center', gap: '12px', boxShadow: '0 10px 25px rgba(0,0,0,0.2)', animation: 'popIn 0.3s ease-out' }}>
-          <CheckCircle2 size={18} color="var(--accent-success)" />
-          <span style={{ fontSize: '0.9rem', fontWeight: 500 }}>{toast}</span>
-          <X size={16} style={{ cursor: 'pointer', opacity: 0.7 }} onClick={() => setToast(null)} />
+        <div style={{ position: 'fixed', bottom: 30, right: 30, background: 'var(--bg-card)', color: 'var(--text-primary)', border: '1px solid var(--border-medium)', padding: '14px 20px', borderRadius: '14px', zIndex: 1000, display: 'flex', alignItems: 'center', gap: '12px', boxShadow: 'var(--shadow-lg)', maxWidth: '460px', animation: 'popIn 0.3s ease-out' }}>
+          <CheckCircle2 size={20} color="var(--accent-success)" style={{ flexShrink: 0 }} />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0, flex: 1 }}>
+            <span style={{ fontSize: '0.9rem', fontWeight: 700 }}>{toast.title}</span>
+            {toast.detail && (
+              <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', wordBreak: 'break-word' }}>{toast.detail}</span>
+            )}
+            {(toast.savedPath || toast.subfolder) && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (toast.savedPath) {
+                    void revealFileInExplorer(toast.savedPath);
+                  } else if (toast.subfolder) {
+                    void openDataFolderInExplorer(toast.subfolder);
+                  }
+                }}
+                style={{
+                  alignSelf: 'flex-start',
+                  marginTop: '2px',
+                  padding: '4px 10px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--accent-primary)',
+                  background: 'var(--accent-primary-light)',
+                  color: 'var(--accent-primary)',
+                  fontSize: '0.74rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                }}
+              >
+                <FolderOpen size={13} /> Ver en Explorador
+              </button>
+            )}
+          </div>
+          <X size={16} style={{ cursor: 'pointer', opacity: 0.7, flexShrink: 0 }} onClick={() => setToast(null)} />
         </div>
       )}
 
@@ -292,12 +442,37 @@ const Dashboard = () => {
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--accent-success)', fontSize: '0.85rem', fontWeight: 500 }}>
           <CheckCircle2 size={16} /> Base de datos actualizada ahora
         </div>
-        <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
-          <button className="btn btn-outline" onClick={() => showToast("Abriendo configuración de widgets...")}><SlidersHorizontal size={16} /> Personalizar Widgets</button>
+        <div style={{ display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
+          {/* Botón Exportar Excel Modular (Ejecutivo o Completo) */}
+          <button
+            type="button"
+            data-excel-btn="true"
+            className="btn"
+            onClick={() => setIsExcelModalOpen(true)}
+            disabled={isExportingExcel}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '8px',
+              padding: '10px 16px',
+              borderRadius: '999px',
+              background: 'var(--bg-card)',
+              border: '1px solid var(--accent-success)',
+              color: 'var(--accent-success)',
+              fontWeight: 700,
+              fontSize: '0.85rem',
+              opacity: isExportingExcel ? 0.65 : 1,
+              cursor: isExportingExcel ? 'wait' : 'pointer',
+              boxShadow: 'var(--shadow-sm)',
+            }}
+            title="Configurar y exportar Excel Ejecutivo o Completo (unido o en archivos separados)"
+          >
+            <FileSpreadsheet size={17} />
+            {isExportingExcel ? 'Generando Excel...' : 'Exportar Excel'}
+          </button>
 
-          
-          {/* Animated Download Button */}
-          <div className="container-dl">
+          {/* Animated Download Button (PDF) */}
+          <div className="container-dl" title="Descargar reporte ejecutivo en PDF">
             <label className="label">
               <input type="checkbox" className="input" onChange={(e) => {
                 if (e.target.checked) {
@@ -313,8 +488,8 @@ const Dashboard = () => {
                 </svg>
                 <div className="square"></div>
               </span>
-              <p className="title">Exportar</p>
-              <p className="title">Abrir</p>
+              <p className="title">PDF</p>
+              <p className="title">Listo</p>
             </label>
           </div>
         </div>
@@ -382,7 +557,7 @@ const Dashboard = () => {
                   <RechartsTooltip cursor={{ fill: 'var(--bg-app)' }} />
                   <Bar dataKey="uv" radius={[6, 6, 0, 0]}>
                     {filteredRevenue.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={index === filteredRevenue.length - 3 ? 'url(#colorUv)' : '#E0E7FF'} />
+                      <Cell key={`cell-${index}`} fill={index === filteredRevenue.length - 3 ? 'url(#colorUv)' : 'var(--chart-bar-muted)'} />
                     ))}
                   </Bar>
                   <defs>
@@ -401,7 +576,7 @@ const Dashboard = () => {
             <div className="flex-between" style={{ marginBottom: '16px' }}>
               <div>
                 <h3 style={{ fontSize: '1rem', fontWeight: 700, marginBottom: '4px' }}>Comparativo Financiero</h3>
-                <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: 500 }}>Últimos 7 meses</span>
+                <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: 500 }}>Período {getPeriodLabel()}</span>
               </div>
               <div style={{ display: 'flex', gap: '16px', fontSize: '0.75rem', fontWeight: 500 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -409,11 +584,11 @@ const Dashboard = () => {
                   <span style={{ color: 'var(--text-secondary)' }}>Ingresos</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <div style={{ width: '10px', height: '10px', borderRadius: '3px', background: '#E0E7FF' }}></div>
+                  <div style={{ width: '10px', height: '10px', borderRadius: '3px', background: 'var(--chart-bar-muted)' }}></div>
                   <span style={{ color: 'var(--text-secondary)' }}>Costos</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <div style={{ width: '10px', height: '10px', borderRadius: '3px', background: '#10B981' }}></div>
+                  <div style={{ width: '10px', height: '10px', borderRadius: '3px', background: 'var(--accent-success)' }}></div>
                   <span style={{ color: 'var(--text-secondary)' }}>Ganancia</span>
                 </div>
               </div>
@@ -430,8 +605,8 @@ const Dashboard = () => {
                     contentStyle={{ background: 'var(--bg-card)', border: '1px solid var(--border-medium)', borderRadius: '8px', fontSize: '0.85rem' }}
                   />
                   <Bar dataKey="ingresos" fill="#6366F1" radius={[4, 4, 0, 0]} name="Ingresos" />
-                  <Bar dataKey="costos" fill="#E0E7FF" radius={[4, 4, 0, 0]} name="Costos" />
-                  <Bar dataKey="ganancia" fill="#10B981" radius={[4, 4, 0, 0]} name="Ganancia" />
+                  <Bar dataKey="costos" fill="var(--chart-bar-muted)" radius={[4, 4, 0, 0]} name="Costos" />
+                  <Bar dataKey="ganancia" fill="var(--accent-success)" radius={[4, 4, 0, 0]} name="Ganancia" />
                 </BarChart>
               </ResponsiveContainer>
             </div>
@@ -551,8 +726,8 @@ const Dashboard = () => {
               <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}><span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>0%</span> vs mes pasado</span>
             </div>
             <div style={{ display: 'flex', gap: '16px', fontSize: '0.75rem', color: 'var(--text-secondary)', marginBottom: '16px', fontWeight: 500 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><div style={{ width: '8px', height: '8px', background: '#E0E7FF', borderRadius: '50%' }}></div> Falsos +</div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><div style={{ width: '8px', height: '8px', background: '#A5B4FC', borderRadius: '50%' }}></div> Revisión</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><div style={{ width: '8px', height: '8px', background: 'var(--chart-bar-muted)', borderRadius: '50%' }}></div> Falsos +</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><div style={{ width: '8px', height: '8px', background: 'var(--chart-bar-mid)', borderRadius: '50%' }}></div> Revisión</div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}><div style={{ width: '8px', height: '8px', background: '#6366F1', borderRadius: '50%' }}></div> Verificados</div>
             </div>
             <div style={{ height: '140px', width: '100%', cursor: 'crosshair' }} onClick={() => showToast("Analizando gráfico de retención...")}>
@@ -561,14 +736,24 @@ const Dashboard = () => {
                   <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 11, fill: 'var(--text-muted)', fontWeight: 500 }} />
                   <RechartsTooltip cursor={{ fill: 'transparent' }} />
                   <Bar dataKey="verificados" stackId="a" fill="#6366F1" radius={[0, 0, 4, 4]} />
-                  <Bar dataKey="pendientes" stackId="a" fill="#A5B4FC" />
-                  <Bar dataKey="falsosPositivos" stackId="a" fill="#E0E7FF" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="pendientes" stackId="a" fill="var(--chart-bar-mid)" />
+                  <Bar dataKey="falsosPositivos" stackId="a" fill="var(--chart-bar-muted)" radius={[4, 4, 0, 0]} />
                 </BarChart>
               </ResponsiveContainer>
             </div>
           </div>
         </div>
       </div>
+
+      <ExcelExportModal
+        isOpen={isExcelModalOpen}
+        onClose={() => setIsExcelModalOpen(false)}
+        title="Exportar Reporte Financiero a Excel"
+        subtitle={`Período activo: ${getPeriodLabel()} · Cálculos verificados sin ITBIS en ganancia neta`}
+        reports={DASHBOARD_EXCEL_REPORTS}
+        isExporting={isExportingExcel}
+        onConfirm={handleConfirmExportExcel}
+      />
     </div>
   );
 };

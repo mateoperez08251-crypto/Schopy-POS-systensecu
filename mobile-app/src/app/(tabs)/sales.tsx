@@ -6,8 +6,9 @@ import { useTheme } from '../../context/ThemeContext';
 import Animated, { FadeInUp } from 'react-native-reanimated';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { startOfDay, endOfDay } from 'date-fns';
-import { collection, query, orderBy, onSnapshot, where } from 'firebase/firestore';
+import { collection, query, onSnapshot, where } from 'firebase/firestore';
 import { db } from '../../firebase/config';
+import { useAuth } from '../../context/AuthContext';
 
 interface Transaction {
   id: string;
@@ -22,7 +23,8 @@ interface Transaction {
 
 export default function SalesScreen() {
   const { colors, theme } = useTheme();
-  
+  const { user } = useAuth();
+
   // Estados para el Calendario
   const [selectedDate, setSelectedDate] = useState(new Date());
   const [showDatePicker, setShowDatePicker] = useState(false);
@@ -36,19 +38,19 @@ export default function SalesScreen() {
     const start = startOfDay(selectedDate);
     const end = endOfDay(selectedDate);
 
-    // Escuchar ventas de este día
-    const qSales = query(
-      collection(db, 'sales'),
-      where('timestamp', '>=', start),
-      where('timestamp', '<=', end)
-    );
+    if (!user?.uid) return;
 
-    // Escuchar cierres de caja de este día
-    const qRegisters = query(
-      collection(db, 'cash_registers'),
-      where('timestamp', '>=', start),
-      where('timestamp', '<=', end)
-    );
+    // Solo los datos de ESTA empresa (las reglas de seguridad rechazan cualquier otra consulta).
+    // El filtro por día se hace en el teléfono para no requerir índices compuestos.
+    const qSales = query(collection(db, 'sales'), where('companyId', '==', user.uid));
+    const qRegisters = query(collection(db, 'cash_registers'), where('companyId', '==', user.uid));
+
+    // Las ventas del POS de escritorio guardan `createdAt` (texto ISO); otras, `timestamp`.
+    const getDate = (d: any): Date | null => {
+      const date = d.timestamp?.toDate ? d.timestamp.toDate() : new Date(d.createdAt || d.date || NaN);
+      return isNaN(date.getTime()) ? null : date;
+    };
+    const inSelectedDay = (date: Date | null) => !!date && date >= start && date <= end;
 
     // Debido a que Firestore no permite un "OR" fácil combinando colecciones con orderBy,
     // usamos múltiples snapshots y los unimos en memoria (ya que filtramos por un solo día).
@@ -65,13 +67,13 @@ export default function SalesScreen() {
     };
 
     const unsubSales = onSnapshot(qSales, (snapshot) => {
-      salesData = snapshot.docs.map(doc => {
+      salesData = snapshot.docs.filter(doc => inSelectedDay(getDate(doc.data()))).map(doc => {
         const d = doc.data();
-        const date = d.timestamp?.toDate ? d.timestamp.toDate() : new Date();
+        const date = getDate(d) as Date;
         return {
           id: `sale_${doc.id}`,
-          title: `Venta #${d.orderId || doc.id.substring(0, 6)}`,
-          subtitle: `${d.itemsCount || 1} artículos - Caja Principal`,
+          title: `Venta #${d.orderId || d.id || doc.id.substring(0, 6)}`,
+          subtitle: `${d.itemsCount || (Array.isArray(d.items) ? d.items.length : 1)} artículos - Caja Principal`,
           time: date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           type: 'sale',
           amount: `$${(d.total || 0).toFixed(2)}`,
@@ -86,9 +88,9 @@ export default function SalesScreen() {
     });
 
     const unsubRegisters = onSnapshot(qRegisters, (snapshot) => {
-      registersData = snapshot.docs.map(doc => {
+      registersData = snapshot.docs.filter(doc => inSelectedDay(getDate(doc.data()))).map(doc => {
         const d = doc.data();
-        const date = d.timestamp?.toDate ? d.timestamp.toDate() : new Date();
+        const date = getDate(d) as Date;
         return {
           id: `reg_${doc.id}`,
           title: `Cierre de Caja`,
@@ -110,7 +112,7 @@ export default function SalesScreen() {
       unsubSales();
       unsubRegisters();
     };
-  }, [selectedDate]); // Se vuelve a ejecutar cuando cambia la fecha
+  }, [selectedDate, user?.uid]); // Se vuelve a ejecutar cuando cambia la fecha
 
   const onValueChange = (event: any, selectedDate?: Date) => {
     if (selectedDate) {

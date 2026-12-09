@@ -1,15 +1,18 @@
 import React, { useState, useEffect } from 'react';
-import { CloudUpload, Download, ShieldCheck, AlertTriangle, X, CheckCircle2, FileDown, RefreshCw, Database } from 'lucide-react';
+import { CloudUpload, Download, ShieldCheck, AlertTriangle, X, CheckCircle2, FileDown, RefreshCw, Database, FolderOpen } from 'lucide-react';
 import { doc, setDoc, getDoc } from 'firebase/firestore';
 import { signInWithEmailAndPassword, onAuthStateChanged } from 'firebase/auth';
 import { db, auth } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
 import { getLocalData, saveLocalData } from '../services/localDb';
+import { openDataFolderInExplorer, revealFileInExplorer } from '../services/diskStorage';
+import LanDataConfigCard from '../components/settings/LanDataConfigCard';
 import { 
   performBackupNow, 
   getLastBackupInfo, 
   exportBackupAsJson, 
-  restoreFromSnapshot, 
+  restoreSnapshotToDatabase,
+  downloadCloudBackup,
   BackupStats,
   COLLECTIONS 
 } from '../services/autoBackup';
@@ -154,7 +157,7 @@ const BackupScreen = () => {
       return;
     }
 
-    if (!window.confirm('¿Estás seguro de que deseas restaurar desde la nube? Esto SOBREESCRIBIRÁ todos tus datos locales actuales.')) {
+    if (!window.confirm('¿Restaurar desde la nube? Los productos, clientes y ventas volverán a como estaban en el respaldo (incluido el stock). Lo creado después del respaldo se conserva.')) {
       return;
     }
 
@@ -171,14 +174,10 @@ const BackupScreen = () => {
     setMessage({ type: '', text: '' });
 
     try {
-      const docRef = doc(db, 'backups', backupId);
-      const docSnap = await getDoc(docRef);
+      const data = await downloadCloudBackup(companyId || undefined);
 
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-        restoreFromSnapshot(data);
-        refreshStats();
-        setMessage({ type: 'success', text: 'Datos restaurados exitosamente. Por favor, reinicia o recarga la aplicación.' });
+      if (data) {
+        await applyRestore(data, 'la nube');
       } else {
         setMessage({ type: 'error', text: 'No se encontró ninguna copia de seguridad en la nube.' });
       }
@@ -191,17 +190,50 @@ const BackupScreen = () => {
     setPendingAction(null);
   };
 
-  const handleExportJson = () => {
-    const ok = exportBackupAsJson();
-    if (ok) {
-      setMessage({ type: 'success', text: 'Archivo de respaldo .JSON descargado a tu computadora.' });
-    } else {
-      setMessage({ type: 'error', text: 'No se pudo generar el archivo de descarga.' });
+  const [lastExportedPath, setLastExportedPath] = useState<string | null>(null);
+
+  const handleExportJson = async () => {
+    setLoading(true);
+    try {
+      const res = await exportBackupAsJson(companyId || undefined);
+      if (res.ok) {
+        setLastExportedPath(res.savedPath);
+        setMessage({
+          type: 'success',
+          text: res.savedPath
+            ? `Respaldo guardado en disco: ${res.savedPath}`
+            : `Archivo de respaldo ${res.fileName} descargado a tu computadora.`,
+        });
+      } else {
+        setMessage({ type: 'error', text: 'No se pudo generar el archivo de descarga.' });
+      }
+    } finally {
+      setLoading(false);
     }
   };
 
-  const handleRestoreLocalSnapshot = () => {
-    if (!window.confirm('¿Deseas restaurar la última copia automática local? Esto restaurará el último estado guardado en este equipo.')) {
+  // Escribe el respaldo en la base de datos real (antes solo se escribía localStorage
+  // y Firestore lo sobrescribía al instante, por eso "restaurar" no hacía nada).
+  const applyRestore = async (snapshot: any, origin: string) => {
+    const result = await restoreSnapshotToDatabase(snapshot, companyId || undefined);
+    refreshStats();
+    if (result.success) {
+      const r = result.restored;
+      setMessage({
+        type: 'success',
+        text: `Datos restaurados desde ${origin}: ${r.inventory || 0} productos, ${r.sales || 0} ventas, ${r.customers || 0} clientes, ${r.suppliers || 0} proveedores. Las ventas y productos creados después del respaldo se conservaron.`
+      });
+    } else {
+      setMessage({ type: 'error', text: result.message || 'No se pudo restaurar el respaldo.' });
+    }
+  };
+
+  const handleRestoreLocalSnapshot = async () => {
+    if (currentUser?.role !== 'admin') {
+      setMessage({ type: 'error', text: 'Solo un administrador puede restaurar copias de seguridad.' });
+      return;
+    }
+    if (!window.confirm('¿Deseas restaurar la última copia automática local? Los productos, clientes y ventas volverán a como estaban en esa copia (incluido el stock).')) {
       return;
     }
     const raw = localStorage.getItem('schopy_auto_backup_latest');
@@ -209,13 +241,19 @@ const BackupScreen = () => {
       setMessage({ type: 'error', text: 'No hay copia de seguridad local disponible para restaurar.' });
       return;
     }
+    let parsed: any;
     try {
-      const parsed = JSON.parse(raw);
-      restoreFromSnapshot(parsed);
-      refreshStats();
-      setMessage({ type: 'success', text: 'Datos restaurados desde la copia local. Recarga la aplicación para visualizar los cambios.' });
+      parsed = JSON.parse(raw);
     } catch (e) {
       setMessage({ type: 'error', text: 'El archivo de respaldo local está dañado.' });
+      return;
+    }
+    setLoading(true);
+    setMessage({ type: '', text: '' });
+    try {
+      await applyRestore(parsed, 'la copia local');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -297,9 +335,24 @@ const BackupScreen = () => {
           display: 'flex', alignItems: 'center', gap: '8px'
         }}>
           {message.type === 'success' ? <ShieldCheck size={20} /> : <AlertTriangle size={20} />}
-          <span style={{ fontWeight: 600 }}>{message.text}</span>
+          <span style={{ fontWeight: 600, flex: 1 }}>{message.text}</span>
+          {lastExportedPath && (
+            <button
+              type="button"
+              className="btn btn-outline"
+              onClick={() => void revealFileInExplorer(lastExportedPath)}
+              style={{ padding: '5px 10px', fontSize: '0.78rem', whiteSpace: 'nowrap' }}
+            >
+              <FolderOpen size={14} /> Ver en Explorador
+            </button>
+          )}
         </div>
       )}
+
+      {/* Panel de PC Principal (Servidor LAN) y Carpeta de Datos Visible */}
+      <div style={{ marginBottom: '24px' }}>
+        <LanDataConfigCard />
+      </div>
 
       {/* Grid de Acciones */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '20px' }}>

@@ -1,14 +1,34 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { Search, Clock, Receipt, Printer, Calendar as CalendarIcon, Download, Edit, ShoppingCart, RotateCcw, Trash2, CheckCircle } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import { Search, Clock, Receipt, Printer, Calendar as CalendarIcon, Download, Edit, ShoppingCart, RotateCcw, Trash2, CheckCircle, CheckCircle2, AlertTriangle, X, FolderOpen, CreditCard } from 'lucide-react';
 import { updateSale, deleteSale } from '../firebase/localSalesService';
-import { updateInventoryItem } from '../firebase/inventoryService';
+import { adjustInventoryStock } from '../firebase/inventoryService';
 import { addReturn } from '../firebase/returnsService';
 import { logAuditEvent } from '../firebase/auditService';
 import EditSaleModal from '../components/sales/EditSaleModal';
+import CustomerCreditsModal from '../components/customers/CustomerCreditsModal';
+import ExcelExportModal, { type ExcelReportOption } from '../components/excel/ExcelExportModal';
+import type { ExcelDeliveryMode, ExcelStyleMode, SalesReportId } from '../utils/excelExportPro';
+import { openDataFolderInExplorer, revealFileInExplorer } from '../services/diskStorage';
 import { getInvoiceTotal, getStockChanges, getTaxFactor } from '../utils/invoice';
+import { getCreditStatus, getSaleBalanceDue, getSalePaidAmount, isCreditOverdue, isCreditSale } from '../utils/creditHelpers';
+import { toDayKey } from '../utils/dateRanges';
+
+const SALES_EXCEL_REPORTS: ExcelReportOption[] = [
+  {
+    id: 'sales_resumen',
+    label: 'Resumen Ejecutivo de Ventas',
+    description: 'Totales netos (excluyendo devueltas), créditos pendientes, métodos de pago y 1 gráfica de barras.',
+    defaultExecutive: true,
+  },
+  {
+    id: 'sales_detalle',
+    label: 'Detalle de Transacciones',
+    description: 'Listado factura por factura con fórmulas SUMIF que separan ventas completadas de devoluciones.',
+    defaultExecutive: true,
+  },
+];
 
 interface SalesHistoryProps {
   salesHistory: any[];
@@ -30,17 +50,27 @@ const AnimatedCheckbox = ({ checked, onChange }: { checked: boolean, onChange: (
 const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, showToast }) => {
   const navigate = useNavigate();
   const [searchTerm, setSearchTerm] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'credit_pending' | 'credit_paid' | 'returned'>('all');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [returnModalSale, setReturnModalSale] = useState<any | null>(null);
   const [isReturning, setIsReturning] = useState(false);
   const [editingSale, setEditingSale] = useState<any | null>(null);
+  const [creditSaleModal, setCreditSaleModal] = useState<any | null>(null);
   const [returnUnits, setReturnUnits] = useState<Record<string, number>>({});
+  const todayIso = toDayKey(new Date());
   const { userData, companyId, currentUser } = useAuth();
   const currency = userData?.currency || '$';
   const anyUserData = userData as any;
-  const [exportToast, setExportToast] = useState(false);
+  const [exportNotice, setExportNotice] = useState<{ title: string; detail: string; isError?: boolean; savedPath?: string | null } | null>(null);
+  const [isExportingExcel, setIsExportingExcel] = useState(false);
+  const [isExcelModalOpen, setIsExcelModalOpen] = useState(false);
+
+  const showExportNotice = (title: string, detail: string, isError = false, savedPath?: string | null) => {
+    setExportNotice({ title, detail, isError, savedPath });
+    setTimeout(() => setExportNotice(null), 6500);
+  };
 
   const handlePrintTicket = (sale: any) => {
     if (!sale) return;
@@ -77,11 +107,11 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
           .bold { font-weight: bold; }
           .row { display: flex; justify-content: space-between; margin-bottom: 4px; }
           .line { border-top: 1px dashed #000; margin: 10px 0; }
-          .logo { width: 60px; height: 60px; margin: 0 auto 10px; display: block; border-radius: 8px; }
+          .logo { max-width: 52mm; max-height: 22mm; width: auto; height: auto; object-fit: contain; margin: 0 auto 8px; display: block; border-radius: 6px; filter: grayscale(100%) contrast(1.15); }
         </style>
       </head>
       <body>
-        ${anyUserData?.logoUrl ? `<img src="${anyUserData.logoUrl}" class="logo" alt="Logo" />` : ''}
+        ${(userData?.logoUrl || anyUserData?.logoUrl) ? `<img src="${userData?.logoUrl || anyUserData?.logoUrl}" class="logo" alt="Logo" />` : ''}
         <div class="center bold" style="font-size: 16px; margin-bottom: 4px;">${anyUserData?.businessName || userData?.companyName || 'Mi Negocio'}</div>
         ${anyUserData?.rnc || userData?.taxId ? `<div class="center" style="font-size: 11px;">RNC: ${anyUserData?.rnc || userData?.taxId}</div>` : ''}
         ${userData?.phone ? `<div class="center" style="font-size: 11px;">Tel: ${userData.phone}</div>` : ''}
@@ -107,6 +137,13 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
         
         <div class="row bold" style="font-size: 14px; margin-top: 5px;"><span>TOTAL:</span> <span>${currency}${sale.total.toFixed(2)}</span></div>
         <div class="row" style="font-size: 12px; margin-top: 5px;"><span>Método:</span> <span>${sale.paymentMethod}</span></div>
+        ${isCreditSale(sale) ? `
+        <div class="line"></div>
+        <div class="center bold" style="margin-bottom: 4px;">*** VENTA A CRÉDITO ***</div>
+        <div class="row"><span>Total Abonado:</span> <span>${currency}${getSalePaidAmount(sale).toFixed(2)}</span></div>
+        <div class="row bold"><span>SALDO PENDIENTE:</span> <span>${currency}${getSaleBalanceDue(sale).toFixed(2)}</span></div>
+        ${sale.dueDate ? `<div class="row"><span>Fecha Límite:</span> <span>${sale.dueDate}</span></div>` : ''}
+        ` : ''}
         
         <div class="line"></div>
         <div class="center" style="margin-top: 15px; font-size: 11px;">
@@ -133,35 +170,57 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
     }, 1000);
   };
 
-  const handleExportExcel = () => {
+  const handleOpenExcelModal = () => {
+    if (isExportingExcel) return;
     if (filteredSales.length === 0) {
-      if (showToast) showToast('No hay ventas para exportar', 'error');
+      showExportNotice('Sin ventas para exportar', 'No hay transacciones con los filtros actuales.', true);
       return;
     }
-    const dataToExport = filteredSales.map(sale => ({
-      'ID Ticket': sale.id || '',
-      'Fecha': sale.date || (sale.createdAt ? sale.createdAt.split('T')[0] : ''),
-      'Hora': sale.time || '',
-      'Cliente': sale.client || 'Público en General',
-      'RNC/Cédula': sale.clientRnc || '',
-      'NCF': sale.ncf || '',
-      'Tipo Factura': sale.invoiceType === 'credito' ? 'Crédito Fiscal' : sale.invoiceType === 'consumo' ? 'Consumo' : 'Ticket',
-      'Método de Pago': sale.paymentMethod || '',
-      'Total': sale.total || 0,
-      'Productos': (sale.items || []).map((i: any) => `${i.name} x${i.quantity}`).join(', '),
-      'Estado': sale.status === 'returned' ? 'Devuelta' : 'Completada'
-    }));
-    const worksheet = XLSX.utils.json_to_sheet(dataToExport);
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, 'Ventas');
-    XLSX.writeFile(workbook, `Historial_Ventas_${new Date().toISOString().split('T')[0]}.xlsx`);
-    
-    // Mostrar notificación de descarga exitosa
-    if (showToast) {
-      showToast(`¡Archivo Excel descargado exitosamente! (${filteredSales.length} ventas)`, 'success');
-    } else {
-      setExportToast(true);
-      setTimeout(() => setExportToast(false), 3500);
+    setIsExcelModalOpen(true);
+  };
+
+  const handleConfirmExportExcel = async (excelConfig: {
+    style: ExcelStyleMode;
+    delivery: ExcelDeliveryMode;
+    reports: string[];
+    includeBarChart: boolean;
+  }) => {
+    if (isExportingExcel) return;
+    setIsExportingExcel(true);
+    try {
+      const { exportSalesHistoryExcelPro } = await import('../utils/excelExportPro');
+      const res = await exportSalesHistoryExcelPro(
+        filteredSales,
+        {
+          companyName: userData?.companyName,
+          taxId: userData?.taxId,
+          currency,
+          generatedBy: userData?.name,
+          logoUrl: userData?.logoUrl,
+        },
+        {
+          style: excelConfig.style,
+          delivery: excelConfig.delivery,
+          reports: excelConfig.reports as SalesReportId[],
+          includeBarChart: excelConfig.includeBarChart,
+        }
+      );
+
+      const countFiles = res.files.length;
+      const modeLabel = excelConfig.style === 'ejecutivo' ? 'Ejecutivo' : 'Completo';
+      showExportNotice(
+        countFiles > 1 ? `${countFiles} archivos Excel de Ventas` : `Excel ${modeLabel} de Ventas`,
+        countFiles > 1
+          ? `${res.count} transacción(es) · Guardados en Documentos\\SchopyPOS\\Reportes_Excel`
+          : `${res.fileName} · ${res.count} transacción(es) · ${excelConfig.reports.length} hoja(s)`,
+        false,
+        res.savedPath
+      );
+    } catch (err) {
+      console.error('Error exportando ventas a Excel:', err);
+      showExportNotice('Error al exportar Excel', 'No se pudo generar el archivo. Intenta nuevamente.', true);
+    } finally {
+      setIsExportingExcel(false);
     }
   };
   
@@ -189,7 +248,7 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
       for (const [productId, units] of Object.entries(stockChanges)) {
         const invItem = inventory.find((i: any) => i.id === productId);
         if (invItem) {
-          await updateInventoryItem(productId, { stock: Math.max(0, (invItem.stock || 0) + units) });
+          await adjustInventoryStock(productId, Number(units) || 0);
         }
       }
       if (showToast) showToast('Factura actualizada', 'success');
@@ -248,8 +307,10 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
   
   const filteredSales = salesHistory.filter(sale => {
     const clientName = sale.client || 'Público en General';
-    const matchesSearch = sale.id.toLowerCase().includes(searchTerm.toLowerCase()) || 
-                          clientName.toLowerCase().includes(searchTerm.toLowerCase());
+    const matchesSearch =
+      String(sale.id || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      clientName.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      String(sale.clientRnc || '').toLowerCase().includes(searchTerm.toLowerCase());
                           
     let matchesDate = true;
     if (dateFrom || dateTo) {
@@ -261,8 +322,23 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
       }
     }
 
-    return matchesSearch && matchesDate;
+    let matchesStatus = true;
+    if (statusFilter === 'credit_pending') {
+      matchesStatus = sale.status !== 'returned' && isCreditSale(sale) && getSaleBalanceDue(sale) > 0;
+    } else if (statusFilter === 'credit_paid') {
+      matchesStatus = sale.status !== 'returned' && isCreditSale(sale) && getSaleBalanceDue(sale) <= 0.01;
+    } else if (statusFilter === 'returned') {
+      matchesStatus = sale.status === 'returned';
+    }
+
+    return matchesSearch && matchesDate && matchesStatus;
   });
+
+  const completedFilteredSales = filteredSales.filter((s) => s.status !== 'returned');
+  const totalNetFiltered = completedFilteredSales.reduce((acc, s) => acc + (Number(s.total) || 0), 0);
+  const totalPendingCreditFiltered = completedFilteredSales
+    .filter((s) => isCreditSale(s))
+    .reduce((acc, s) => acc + getSaleBalanceDue(s), 0);
 
   const handleSelect = (id: string) => {
     setSelectedIds(prev => prev.includes(id) ? prev.filter(i => i !== id) : [...prev, id]);
@@ -313,8 +389,19 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
               <Printer size={18} /> Imprimir ({selectedIds.length})
             </button>
           )}
-          <button className="btn btn-outline" onClick={handleExportExcel} style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Download size={18} /> Exportar Excel
+          <button
+            className="btn btn-outline"
+            onClick={handleOpenExcelModal}
+            disabled={isExportingExcel}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+              opacity: isExportingExcel ? 0.65 : 1,
+              cursor: isExportingExcel ? 'wait' : 'pointer',
+            }}
+          >
+            <Download size={18} /> {isExportingExcel ? 'Generando Excel...' : 'Exportar Excel'}
           </button>
           {selectedIds.length > 0 && userData?.role === 'admin' && (
             <button onClick={handleDeleteSales} className="btn btn-outline" style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--accent-danger)', borderColor: 'var(--accent-danger)' }}>
@@ -324,21 +411,55 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
         </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '20px' }}>
-        <div className="card" style={{ padding: '20px' }}>
-          <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', fontWeight: 600, marginBottom: '8px' }}>Total Ventas (Filtradas)</p>
-          <h2 style={{ fontSize: '2rem', fontWeight: 800, color: 'var(--text-primary)' }}>${filteredSales.reduce((acc, s) => acc + s.total, 0).toFixed(2)}</h2>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '16px' }}>
+        <div className="card" style={{ padding: '18px 20px' }}>
+          <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', fontWeight: 600, marginBottom: '6px' }}>Total Ventas Netas</p>
+          <h2 style={{ fontSize: '1.75rem', fontWeight: 800, color: 'var(--text-primary)', margin: 0 }}>{currency}{totalNetFiltered.toFixed(2)}</h2>
         </div>
-        <div className="card" style={{ padding: '20px' }}>
-          <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', fontWeight: 600, marginBottom: '8px' }}>Transacciones</p>
-          <h2 style={{ fontSize: '2rem', fontWeight: 800, color: 'var(--text-primary)' }}>{filteredSales.length}</h2>
-        </div>
-        <div className="card" style={{ padding: '20px' }}>
-          <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', fontWeight: 600, marginBottom: '8px' }}>Ticket Promedio</p>
-          <h2 style={{ fontSize: '2rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-            ${filteredSales.length > 0 ? (filteredSales.reduce((acc, s) => acc + s.total, 0) / filteredSales.length).toFixed(2) : '0.00'}
+        <div className="card" style={{ padding: '18px 20px' }}>
+          <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', fontWeight: 600, marginBottom: '6px' }}>Por Cobrar (Crédito)</p>
+          <h2 style={{ fontSize: '1.75rem', fontWeight: 800, color: totalPendingCreditFiltered > 0 ? '#D97706' : 'var(--accent-success)', margin: 0 }}>
+            {currency}{totalPendingCreditFiltered.toFixed(2)}
           </h2>
         </div>
+        <div className="card" style={{ padding: '18px 20px' }}>
+          <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', fontWeight: 600, marginBottom: '6px' }}>Transacciones</p>
+          <h2 style={{ fontSize: '1.75rem', fontWeight: 800, color: 'var(--text-primary)', margin: 0 }}>{filteredSales.length}</h2>
+        </div>
+        <div className="card" style={{ padding: '18px 20px' }}>
+          <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', fontWeight: 600, marginBottom: '6px' }}>Ticket Promedio</p>
+          <h2 style={{ fontSize: '1.75rem', fontWeight: 800, color: 'var(--text-primary)', margin: 0 }}>
+            {currency}{completedFilteredSales.length > 0 ? (totalNetFiltered / completedFilteredSales.length).toFixed(2) : '0.00'}
+          </h2>
+        </div>
+      </div>
+
+      {/* Filtros rápidos de estado / crédito */}
+      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+        {[
+          { id: 'all' as const, label: 'Todas las ventas' },
+          { id: 'credit_pending' as const, label: 'Crédito Pendiente' },
+          { id: 'credit_paid' as const, label: 'Crédito Saldado' },
+          { id: 'returned' as const, label: 'Devueltas' },
+        ].map((pill) => (
+          <button
+            key={pill.id}
+            type="button"
+            onClick={() => setStatusFilter(pill.id)}
+            style={{
+              padding: '7px 14px',
+              borderRadius: '999px',
+              border: `1px solid ${statusFilter === pill.id ? 'var(--accent-primary)' : 'var(--border-medium)'}`,
+              background: statusFilter === pill.id ? 'var(--accent-primary-light)' : 'var(--bg-card)',
+              color: statusFilter === pill.id ? 'var(--accent-primary)' : 'var(--text-secondary)',
+              fontWeight: 700,
+              fontSize: '0.8rem',
+              cursor: 'pointer',
+            }}
+          >
+            {pill.label}
+          </button>
+        ))}
       </div>
 
       <div className="card" style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '0', overflow: 'hidden' }}>
@@ -422,38 +543,92 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
             <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '16px' }}>
               {filteredSales.map((sale) => {
                 const isSelected = selectedIds.includes(sale.id);
+                const credit = isCreditSale(sale) && sale.status !== 'returned';
+                const creditBal = credit ? getSaleBalanceDue(sale) : 0;
+                const creditStat = credit ? getCreditStatus(sale) : null;
+                const overdue = credit && isCreditOverdue(sale, todayIso);
                 return (
-                  <div key={sale.id} onClick={() => handleSelect(sale.id)} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '20px', background: isSelected ? 'rgba(24, 94, 224, 0.05)' : 'var(--bg-app)', border: `1px solid ${isSelected ? 'var(--accent-primary)' : 'var(--border-light)'}`, borderRadius: 'var(--radius-lg)', cursor: 'pointer', transition: 'all 0.2s' }}>
+                  <div key={sale.id} onClick={() => handleSelect(sale.id)} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '20px', background: isSelected ? 'rgba(24, 94, 224, 0.05)' : 'var(--bg-app)', border: `1px solid ${isSelected ? 'var(--accent-primary)' : 'var(--border-light)'}`, borderRadius: 'var(--radius-lg)', cursor: 'pointer', transition: 'all 0.2s', flexWrap: 'wrap', gap: '12px' }}>
                     
                     <div style={{ display: 'flex', gap: '20px', alignItems: 'center' }}>
                       <div onClick={(e) => { e.stopPropagation(); handleSelect(sale.id); }} style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                         <AnimatedCheckbox checked={isSelected} onChange={() => handleSelect(sale.id)} />
                       </div>
-                      <div style={{ width: '48px', height: '48px', background: 'var(--bg-card)', border: '1px solid var(--border-medium)', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--accent-primary)' }}>
-                        <Clock size={24} />
+                      <div style={{ width: '48px', height: '48px', background: 'var(--bg-card)', border: '1px solid var(--border-medium)', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: credit ? '#D97706' : 'var(--accent-primary)' }}>
+                        {credit ? <CreditCard size={22} /> : <Clock size={24} />}
                       </div>
                       <div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '4px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '4px', flexWrap: 'wrap' }}>
                           <h4 style={{ fontSize: '1.1rem', fontWeight: 700, margin: 0 }}>{sale.id}</h4>
                           <span style={{ fontSize: '0.75rem', fontWeight: 600, color: sale.status === 'returned' ? 'var(--accent-danger)' : 'var(--accent-primary)', background: sale.status === 'returned' ? 'rgba(239,68,68,0.1)' : 'rgba(59,130,246,0.1)', padding: '2px 8px', borderRadius: '12px' }}>
-                            {sale.time} {sale.status === 'returned' && '• DEVUELTA'} {sale.editedAt && '• EDITADA'}
+                            {sale.date ? `${sale.date} · ` : ''}{sale.time} {sale.status === 'returned' && '• DEVUELTA'} {sale.editedAt && '• EDITADA'}
                           </span>
+                          {credit && (
+                            <span
+                              style={{
+                                fontSize: '0.73rem',
+                                fontWeight: 800,
+                                padding: '2px 9px',
+                                borderRadius: '12px',
+                                background:
+                                  creditStat === 'paid'
+                                    ? 'rgba(16, 185, 129, 0.14)'
+                                    : overdue
+                                    ? 'rgba(239, 68, 68, 0.14)'
+                                    : 'rgba(245, 158, 11, 0.16)',
+                                color:
+                                  creditStat === 'paid'
+                                    ? 'var(--accent-success)'
+                                    : overdue
+                                    ? 'var(--accent-danger)'
+                                    : '#B45309',
+                              }}
+                            >
+                              {creditStat === 'paid'
+                                ? 'CRÉDITO SALDADO'
+                                : overdue
+                                ? `VENCIDO · Pend: ${currency}${creditBal.toFixed(2)}`
+                                : `CRÉDITO · Pend: ${currency}${creditBal.toFixed(2)}`}
+                            </span>
+                          )}
                         </div>
                         <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)', margin: 0 }}>
                           {sale.items.length} productos • Cliente: <b>{sale.client || 'Público en General'}</b> • Pago: {sale.paymentMethod}
+                          {credit && sale.dueDate ? ` • Vence: ${sale.dueDate}` : ''}
                         </p>
                       </div>
                     </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '24px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '20px' }}>
                       <div style={{ textAlign: 'right' }}>
                         <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '2px' }}>Total</p>
-                        <h3 style={{ fontSize: '1.4rem', fontWeight: 800, color: 'var(--accent-success)', margin: 0 }}>
-                          ${sale.total.toFixed(2)}
+                        <h3 style={{ fontSize: '1.4rem', fontWeight: 800, color: credit && creditBal > 0 ? '#D97706' : 'var(--accent-success)', margin: 0 }}>
+                          {currency}{(Number(sale.total) || 0).toFixed(2)}
                         </h3>
                       </div>
                       <div style={{ width: '1px', height: '40px', background: 'var(--border-light)' }}></div>
-                      <div style={{ display: 'flex', gap: '8px' }}>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        {credit && (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setCreditSaleModal(sale);
+                            }}
+                            className="btn btn-outline"
+                            title={creditBal > 0 ? 'Registrar abono a crédito' : 'Ver historial de abonos'}
+                            style={{
+                              padding: '10px 12px',
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '6px',
+                              fontWeight: 700,
+                              borderColor: creditBal > 0 ? '#D97706' : 'var(--accent-success)',
+                              color: creditBal > 0 ? '#B45309' : 'var(--accent-success)',
+                            }}
+                          >
+                            <CreditCard size={16} /> {creditBal > 0 ? 'Abonar' : 'Abonos'}
+                          </button>
+                        )}
                         <button onClick={(e) => { e.stopPropagation(); handlePrintTicket(sale); }} className="btn btn-outline" title="Re-imprimir Ticket" style={{ padding: '10px' }}>
                           <Printer size={18} />
                         </button>
@@ -544,8 +719,7 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
                       for (const item of returnModalSale.items) {
                         const invItem = inventory.find((i: any) => i.id === item.id);
                         if (invItem) {
-                          const newStock = (invItem.stock || 0) + item.quantity;
-                          await updateInventoryItem(item.id, { stock: newStock });
+                          await adjustInventoryStock(item.id, Number(item.quantity) || 0);
                         }
                       }
 
@@ -592,17 +766,100 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
         />
       )}
 
-      {/* Toast de exportación exitosa (fallback si no hay showToast prop) */}
-      {exportToast && (
-        <div style={{
-          position: 'fixed', bottom: '32px', left: '50%', transform: 'translateX(-50%)',
-          background: '#10B981', color: 'white', padding: '14px 28px', borderRadius: '12px',
-          fontWeight: 600, boxShadow: '0 10px 25px rgba(0,0,0,0.2)', zIndex: 10000,
-          animation: 'toastSlideUp 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards',
-          display: 'flex', alignItems: 'center', gap: '10px', fontSize: '0.95rem'
-        }}>
-          <CheckCircle size={20} />
-          ¡Archivo Excel descargado exitosamente!
+      <CustomerCreditsModal
+        isOpen={Boolean(creditSaleModal)}
+        onClose={() => setCreditSaleModal(null)}
+        singleSale={creditSaleModal}
+        salesHistory={salesHistory}
+        currency={currency}
+        showToast={showToast}
+      />
+
+      <ExcelExportModal
+        isOpen={isExcelModalOpen}
+        onClose={() => setIsExcelModalOpen(false)}
+        title="Exportar Historial de Ventas a Excel"
+        subtitle={`${filteredSales.length} transacción(es) en el rango actual · Devueltas excluidas de totales`}
+        reports={SALES_EXCEL_REPORTS}
+        isExporting={isExportingExcel}
+        onConfirm={handleConfirmExportExcel}
+      />
+
+      {/* Aviso personalizado de Exportación Excel (estilo Dashboard) */}
+      {exportNotice && (
+        <div
+          style={{
+            position: 'fixed',
+            bottom: 30,
+            right: 30,
+            background: 'var(--bg-card)',
+            color: 'var(--text-primary)',
+            border: `1px solid ${exportNotice.isError ? 'var(--accent-danger)' : 'var(--accent-success)'}`,
+            padding: '14px 20px',
+            borderRadius: '14px',
+            zIndex: 10000,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '12px',
+            boxShadow: 'var(--shadow-lg)',
+            animation: 'popIn 0.3s ease-out',
+            maxWidth: '460px',
+          }}
+        >
+          <div
+            style={{
+              width: '34px',
+              height: '34px',
+              borderRadius: '10px',
+              background: exportNotice.isError ? 'var(--accent-danger-light)' : 'var(--accent-success-light)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            {exportNotice.isError ? (
+              <AlertTriangle size={18} color="var(--accent-danger)" />
+            ) : (
+              <CheckCircle2 size={18} color="var(--accent-success)" />
+            )}
+          </div>
+          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <div style={{ fontSize: '0.9rem', fontWeight: 700, color: 'var(--text-primary)' }}>{exportNotice.title}</div>
+            <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', wordBreak: 'break-word' }}>
+              {exportNotice.detail}
+            </div>
+            {!exportNotice.isError && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (exportNotice.savedPath) {
+                    void revealFileInExplorer(exportNotice.savedPath);
+                  } else {
+                    void openDataFolderInExplorer('Reportes_Excel');
+                  }
+                }}
+                style={{
+                  alignSelf: 'flex-start',
+                  marginTop: '2px',
+                  padding: '4px 10px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--accent-primary)',
+                  background: 'var(--accent-primary-light)',
+                  color: 'var(--accent-primary)',
+                  fontSize: '0.74rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                }}
+              >
+                <FolderOpen size={13} /> Ver en Explorador
+              </button>
+            )}
+          </div>
+          <X size={16} style={{ cursor: 'pointer', color: 'var(--text-muted)', flexShrink: 0 }} onClick={() => setExportNotice(null)} />
         </div>
       )}
     </div>

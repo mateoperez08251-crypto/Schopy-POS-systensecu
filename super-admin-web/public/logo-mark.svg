@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="68 48 408 408" width="512" height="512">
+  <defs>
+    <linearGradient id="cyanMark" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Cara Superior Isométrica (Marco hueco sin fondo) -->
+  <path
+    fill-rule="evenodd"
+    fill="url(#cyanMark)"
+    d="M250 88 L396 172 L250 256 L104 172 Z M250 119 L342 172 L250 225 L158 172 Z"
+  />
+
+  <!-- Cara Izquierda Isométrica: S Geométrica Cian -->
+  <path
+    fill="url(#cyanMark)"
+    d="M104 190 L250 274 L250 308 L138 244 L138 272 L250 336 L250 436 L104 352 L104 318 L216 382 L216 354 L104 290 Z"
+  />
+
+  <!-- Cara Derecha Isométrica: Terminal >_ (borde fino para verse nítida en claro y oscuro) -->
+  <polygon points="250,274 396,190 396,352 250,436" fill="#F8FAFC" stroke="#1E293B" stroke-width="5" stroke-linejoin="round"/>
+
+  <!-- Símbolo > simétrico -->
+  <polygon points="274,294 326,306 326,322 274,394 274,373 308,325 274,316" fill="#0F172A"/>
+  <!-- Guión bajo _ -->
+  <polygon points="334,344 378,319 378,334 334,359" fill="#0F172A"/>
+
+  <!-- Punto Ámbar de Telemetría -->
+  <circle cx="416" cy="102" r="24" fill="#F59E0B"/>
+</svg>

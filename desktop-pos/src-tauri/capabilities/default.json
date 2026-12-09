@@ -14,7 +14,11 @@
     {
       "identifier": "http:default",
       "allow": [
-        { "url": "https://rnc.megaplus.com.do/*" }
+        { "url": "https://rnc.megaplus.com.do/*" },
+        { "url": "http://127.0.0.1:11435/*" },
+        { "url": "http://127.0.0.1:11434/*" },
+        { "url": "http://localhost:11435/*" },
+        { "url": "http://localhost:11434/*" }
       ]
     }
   ]

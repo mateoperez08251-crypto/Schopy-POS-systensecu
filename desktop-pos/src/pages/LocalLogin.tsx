@@ -1,331 +1,529 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
-import { Shield, AlertCircle, User, ArrowLeft, Unlock, LogOut } from 'lucide-react';
-import { updateStaffLocal } from '../firebase/localStaffService';
+import { useSeasonalTheme } from '../context/SeasonalThemeContext';
+import { useT } from '../i18n/LanguageContext';
+import GoldenHolidayGreeting from '../theme/GoldenHolidayGreeting';
+import { saveDarkModePreference } from '../services/uiPrefsStorage';
+import { AlertCircle, User, LogOut, Keyboard, Delete, Moon, Sun, ArrowRight } from 'lucide-react';
 
-const LocalLogin = () => {
-  const { localLogin, forceLogin, hasAdmin, createInitialAdmin, staffList, firebaseLogout, companyId } = useAuth();
+const getShiftGreeting = (date: Date) => {
+  const h = date.getHours();
+  if (h < 12) return 'Buenos días · Turno Matutino';
+  if (h < 19) return 'Buenas tardes · Turno Vespertino';
+  return 'Buenas noches · Turno Nocturno';
+};
+
+const LocalLogin: React.FC = () => {
+  const { logoSrc, isChristmas } = useSeasonalTheme();
+  const t = useT();
+  const { localLogin, forceLogin, hasAdmin, createInitialAdmin, staffList, firebaseLogout, skipPinLogin } = useAuth();
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
+  const [shaking, setShaking] = useState(false);
   const [isFirstTime, setIsFirstTime] = useState(false);
   const [adminName, setAdminName] = useState('Administrador');
-  
-  const [users, setUsers] = useState<any[]>([]);
-  const [selectedUser, setSelectedUser] = useState<any | null>(null);
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [showTouchKeypad, setShowTouchKeypad] = useState(false);
+  const [now, setNow] = useState(() => new Date());
+  const [isDark, setIsDark] = useState(() => document.body.classList.contains('dark-mode'));
+  const adminInputRef = useRef<HTMLInputElement>(null);
 
+  // Reloj en vivo
+  useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), 15000);
+    return () => clearInterval(id);
+  }, []);
+
+  // Preseleccionar último usuario usado
   useEffect(() => {
     setIsFirstTime(!hasAdmin);
-    if (hasAdmin) {
-      setUsers(staffList);
+    if (hasAdmin && staffList.length > 0) {
+      const lastId = localStorage.getItem('schopy_last_user_id');
+      const idx = lastId ? staffList.findIndex((u) => u.id === lastId) : -1;
+      setSelectedIndex(idx >= 0 ? idx : 0);
     }
   }, [hasAdmin, staffList]);
 
-  const handleKeyPress = (key: string) => {
-    if (pin.length < 4) {
-      setPin(prev => prev + key);
-      setError('');
-    }
-  };
+  const selectedUser = !isFirstTime && staffList.length > 0 ? staffList[Math.min(selectedIndex, staffList.length - 1)] : null;
+  const userNeedsPin = isFirstTime || Boolean(selectedUser && selectedUser.pin && !skipPinLogin);
 
-  const handleDelete = () => {
-    setPin(prev => prev.slice(0, -1));
-    setError('');
-  };
+  const triggerError = useCallback((msg: string) => {
+    setError(msg);
+    setShaking(true);
+    setTimeout(() => setShaking(false), 380);
+  }, []);
 
-  const handleSubmit = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    
-    // Si el usuario no tiene PIN, permitir entrar sin escribir nada
-    const needsPin = isFirstTime || (selectedUser && selectedUser.pin);
-    
-    if (needsPin && pin.length < 4) {
-      setError('El PIN debe tener al menos 4 dígitos');
-      return;
-    }
+  const attemptLogin = useCallback(
+    async (candidatePin: string, userOverride?: any) => {
+      const targetUser = userOverride || selectedUser;
+      const needsPinNow = isFirstTime || Boolean(targetUser && targetUser.pin && !skipPinLogin);
 
-    try {
-      if (isFirstTime) {
-        await createInitialAdmin(adminName, pin);
-      } else {
-        const success = await localLogin(pin, selectedUser?.id);
-        if (!success) {
-          setError('PIN incorrecto para este usuario');
-          setPin('');
-        }
+      if (!isFirstTime && targetUser && !needsPinNow) {
+        forceLogin(targetUser);
+        return;
       }
-    } catch (err: any) {
-      setError(err.message || 'Error al iniciar sesión');
-      setPin('');
-    }
-  };
 
-  const handleBypass = async () => {
-    if (selectedUser) {
+      if (needsPinNow && candidatePin.length < 4) {
+        triggerError('Ingresa los 4 dígitos de tu PIN');
+        return;
+      }
+
       try {
-        if (!companyId) throw new Error('No hay empresa');
-        await updateStaffLocal(selectedUser.id, { ...selectedUser, pin: '', companyId });
-        selectedUser.pin = '';
-        forceLogin(selectedUser);
+        if (isFirstTime) {
+          if (!adminName.trim()) {
+            triggerError('Escribe el nombre del administrador');
+            return;
+          }
+          await createInitialAdmin(adminName.trim(), candidatePin);
+        } else if (targetUser) {
+          const ok = await localLogin(candidatePin, targetUser.id);
+          if (!ok) {
+            triggerError('PIN incorrecto para este usuario');
+            setPin('');
+          }
+        }
       } catch (err: any) {
-        setError('Error al restablecer contraseña: ' + err.message);
+        triggerError(err?.message || 'Error al iniciar sesión');
+        setPin('');
       }
-    }
+    },
+    [selectedUser, isFirstTime, skipPinLogin, forceLogin, adminName, createInitialAdmin, localLogin, triggerError]
+  );
+
+  const pushDigit = useCallback(
+    (digit: string) => {
+      if (!userNeedsPin) return;
+      setError('');
+      setPin((prev) => {
+        if (prev.length >= 4) return prev;
+        const next = prev + digit;
+        if (next.length === 4 && !isFirstTime) {
+          // Auto-ingreso fluido al completar el 4to dígito
+          setTimeout(() => attemptLogin(next), 90);
+        }
+        return next;
+      });
+    },
+    [userNeedsPin, isFirstTime, attemptLogin]
+  );
+
+  const popDigit = useCallback(() => {
+    setError('');
+    setPin((prev) => prev.slice(0, -1));
+  }, []);
+
+  // Soporte total de teclado físico: 0-9, Backspace, Flechas izquierda/derecha, Enter
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const activeTag = (document.activeElement?.tagName || '').toLowerCase();
+      const typingInNameInput = activeTag === 'input' && document.activeElement === adminInputRef.current;
+
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (typingInNameInput && pin.length < 4) {
+          adminInputRef.current?.blur();
+          return;
+        }
+        attemptLogin(pin);
+        return;
+      }
+
+      if (typingInNameInput) return;
+
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        pushDigit(e.key);
+      } else if (e.key === 'Backspace') {
+        e.preventDefault();
+        popDigit();
+      } else if (e.key === 'Escape') {
+        setPin('');
+        setError('');
+      } else if (!isFirstTime && staffList.length > 1 && e.key === 'ArrowRight') {
+        e.preventDefault();
+        setSelectedIndex((prev) => (prev + 1) % staffList.length);
+        setPin('');
+        setError('');
+      } else if (!isFirstTime && staffList.length > 1 && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setSelectedIndex((prev) => (prev - 1 + staffList.length) % staffList.length);
+        setPin('');
+        setError('');
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pin, isFirstTime, staffList.length, attemptLogin, pushDigit, popDigit]);
+
+  const toggleDarkMode = () => {
+    const next = !isDark;
+    setIsDark(next);
+    document.body.classList.toggle('dark-mode', next);
+    document.documentElement.classList.toggle('dark-mode', next);
+    void saveDarkModePreference(next);
   };
 
-  if (!isFirstTime && !selectedUser) {
-    return (
-      <div style={{
-        minHeight: '100vh',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        background: 'var(--bg-app)',
-        padding: '24px'
-      }}>
-        <div style={{ maxWidth: '800px', width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '32px' }}>
-          <div style={{ textAlign: 'center', position: 'relative' }}>
-            <button 
-              onClick={firebaseLogout}
-              style={{ position: 'absolute', top: '-10px', right: '-40px', background: 'transparent', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8rem' }}
-            >
-              <LogOut size={16} /> Cerrar Empresa
-            </button>
-            <div style={{ width: '80px', height: '80px', background: 'var(--accent-primary)', borderRadius: '20px', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 24px' }}>
-              <Shield size={40} color="white" />
-            </div>
-            <h1 style={{ fontSize: '2rem', fontWeight: 800, color: 'var(--text-primary)' }}>¿Quién está ingresando?</h1>
-            <p style={{ color: 'var(--text-secondary)', marginTop: '8px', fontSize: '1.1rem' }}>Selecciona tu usuario para acceder al sistema</p>
-          </div>
-
-          <div style={{ display: 'flex', gap: '24px', flexWrap: 'wrap', justifyContent: 'center' }}>
-            {users.map(u => (
-              <div 
-                key={u.id}
-                onClick={() => setSelectedUser(u)}
-                className="card hover:shadow-lg"
-                style={{
-                  width: '180px',
-                  padding: '24px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: '16px',
-                  cursor: 'pointer',
-                  transition: 'all 0.2s ease',
-                  border: '2px solid transparent'
-                }}
-              >
-                <div style={{
-                  width: '64px',
-                  height: '64px',
-                  borderRadius: '50%',
-                  background: u.role === 'admin' ? 'var(--accent-primary)' : 'var(--bg-app)',
-                  border: u.role === 'admin' ? 'none' : '2px solid var(--border-medium)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}>
-                  <User size={32} color={u.role === 'admin' ? 'white' : 'var(--text-secondary)'} />
-                </div>
-                <div style={{ textAlign: 'center' }}>
-                  <h3 style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--text-primary)', margin: 0, textTransform: 'capitalize' }}>{u.name}</h3>
-                  <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: 600, textTransform: 'uppercase' }}>{u.role}</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const timeString = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
   return (
-    <div style={{
-      minHeight: '100vh',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      background: 'var(--bg-app)',
-      padding: '24px'
-    }}>
-      <div className="card" style={{
-        maxWidth: '400px',
-        width: '100%',
-        padding: '32px',
+    <div
+      style={{
+        minHeight: '100vh',
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'center',
-        gap: '24px',
-        position: 'relative'
-      }}>
-        
-        {!isFirstTime && selectedUser && (
-          <button 
-            onClick={() => { setSelectedUser(null); setPin(''); setError(''); }}
-            style={{ position: 'absolute', top: '24px', left: '24px', background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '8px' }}
-          >
-            <ArrowLeft size={20} /> Volver
-          </button>
-        )}
+        justifyContent: 'center',
+        background: isDark
+          ? 'radial-gradient(circle at top, rgba(99, 102, 241, 0.14), var(--bg-app) 58%)'
+          : 'radial-gradient(circle at top, rgba(99, 102, 241, 0.08), var(--bg-app) 62%)',
+        padding: '24px',
+        position: 'relative',
+        transition: 'background 0.25s ease',
+      }}
+    >
+      {/* Controles superiores discretos: Modo Oscuro y Cambiar Empresa */}
+      <div style={{ position: 'absolute', top: '20px', right: '24px', display: 'flex', alignItems: 'center', gap: '10px' }}>
+        <button
+          type="button"
+          onClick={toggleDarkMode}
+          className="btn btn-outline"
+          style={{ padding: '8px 12px', borderRadius: '999px', fontSize: '0.8rem' }}
+          title="Alternar modo oscuro"
+        >
+          {isDark ? <Sun size={15} /> : <Moon size={15} />}
+          {isDark ? 'Claro' : 'Oscuro'}
+        </button>
+        <button
+          type="button"
+          onClick={firebaseLogout}
+          className="btn btn-outline"
+          style={{ padding: '8px 12px', borderRadius: '999px', fontSize: '0.8rem', color: 'var(--text-secondary)' }}
+        >
+          <LogOut size={15} /> Cambiar Empresa
+        </button>
+      </div>
 
-        <div style={{ textAlign: 'center', marginTop: (!isFirstTime && selectedUser) ? '32px' : '0' }}>
-          {!isFirstTime && selectedUser ? (
-            <div style={{ width: '64px', height: '64px', borderRadius: '50%', background: selectedUser.role === 'admin' ? 'var(--accent-primary)' : 'var(--bg-app)', border: selectedUser.role === 'admin' ? 'none' : '2px solid var(--border-medium)', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 16px' }}>
-              <User size={32} color={selectedUser.role === 'admin' ? 'white' : 'var(--text-secondary)'} />
-            </div>
-          ) : (
-            <div style={{
-              width: '64px',
-              height: '64px',
-              background: 'var(--accent-primary)',
-              borderRadius: '16px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              margin: '0 auto 16px'
-            }}>
-              <Shield size={32} color="white" />
-            </div>
-          )}
-          
-          <h1 style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-            {isFirstTime ? 'Configuración Inicial' : `Hola, ${selectedUser?.name}`}
-          </h1>
-          <p style={{ color: 'var(--text-secondary)', marginTop: '8px', fontSize: '0.9rem' }}>
-            {isFirstTime 
-              ? 'Crea un PIN maestro para el administrador' 
-              : 'Ingresa tu PIN de acceso'}
-          </p>
+      {/* Marca + Reloj en Vivo + Saludo Dinámico */}
+      <div style={{ textAlign: 'center', marginBottom: '36px' }}>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '10px', marginBottom: '12px' }}>
+          <img
+            src={logoSrc}
+            alt="Schopy POS"
+            style={{ width: '42px', height: '42px', display: 'block', objectFit: 'contain' }}
+          />
+          <span style={{ fontSize: '1.15rem', fontWeight: 800, color: 'var(--text-primary)', letterSpacing: '-0.01em' }}>
+            Schopy POS
+          </span>
         </div>
 
-        {error && (
-          <div style={{
-            width: '100%',
-            padding: '12px',
-            background: 'rgba(239, 68, 68, 0.1)',
-            color: 'var(--accent-danger)',
-            borderRadius: '8px',
-            fontSize: '0.85rem',
-            fontWeight: 600,
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px'
-          }}>
-            <AlertCircle size={16} />
-            {error}
-          </div>
-        )}
+        <div style={{ fontSize: '3rem', fontWeight: 800, color: 'var(--text-primary)', lineHeight: 1.05, letterSpacing: '-0.03em' }}>
+          {timeString}
+        </div>
+        <p style={{ fontSize: '1rem', color: 'var(--text-secondary)', marginTop: '8px', fontWeight: 500 }}>
+          {isFirstTime ? 'Configuración Inicial · Crea tu Administrador' : getShiftGreeting(now)}
+        </p>
+        {isChristmas && <GoldenHolidayGreeting text={t('seasonal.greeting')} size="hero" />}
+      </div>
 
-        <form onSubmit={handleSubmit} style={{ width: '100%' }}>
-          {isFirstTime && (
-            <div style={{ marginBottom: '20px' }}>
-              <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px', display: 'block' }}>Nombre del Administrador</label>
-              <input 
-                type="text" 
-                value={adminName}
-                onChange={e => setAdminName(e.target.value)}
-                required
-                style={{ 
-                  width: '100%', 
-                  padding: '12px', 
-                  borderRadius: '8px', 
-                  border: '1px solid var(--border-medium)',
-                  background: 'var(--bg-app)',
-                  color: 'var(--text-primary)'
-                }} 
-              />
+      {/* Zona Central: Configuración Inicial o Tarjetas Interactivas Minimalistas (Opción 2) */}
+      {isFirstTime ? (
+        <div
+          className="ll-user-card is-selected"
+          style={{ width: '100%', maxWidth: '380px', padding: '28px', display: 'flex', flexDirection: 'column', gap: '18px' }}
+        >
+          <div>
+            <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '6px' }}>
+              Nombre del Administrador
+            </label>
+            <input
+              ref={adminInputRef}
+              autoFocus
+              type="text"
+              value={adminName}
+              onChange={(e) => setAdminName(e.target.value)}
+              style={{
+                width: '100%',
+                padding: '11px 14px',
+                borderRadius: '10px',
+                border: '1px solid var(--border-medium)',
+                background: 'var(--bg-app)',
+                color: 'var(--text-primary)',
+                fontSize: '0.95rem',
+                fontWeight: 600,
+                outline: 'none',
+              }}
+            />
+          </div>
+
+          <div style={{ textAlign: 'center' }}>
+            <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '12px', fontWeight: 600 }}>
+              Define tu PIN maestro de 4 dígitos
+            </div>
+            <div className={shaking ? 'll-pin-shake' : ''} style={{ display: 'flex', justifyContent: 'center', gap: '12px' }}>
+              {[0, 1, 2, 3].map((i) => {
+                const filled = i < pin.length;
+                const active = i === pin.length;
+                return (
+                  <div
+                    key={i}
+                    style={{
+                      width: '52px',
+                      height: '56px',
+                      borderRadius: '12px',
+                      border: `2px solid ${active ? 'var(--accent-primary)' : filled ? 'var(--accent-primary)' : 'var(--border-medium)'}`,
+                      background: 'var(--bg-app)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      boxShadow: active ? '0 0 0 3px rgba(99, 102, 241, 0.2)' : 'none',
+                      transition: 'all 0.16s ease',
+                    }}
+                  >
+                    {filled && <div style={{ width: '12px', height: '12px', borderRadius: '50%', background: 'var(--accent-primary)' }} />}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {error && (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', color: 'var(--accent-danger)', fontSize: '0.83rem', fontWeight: 600 }}>
+              <AlertCircle size={15} /> {error}
             </div>
           )}
 
-          <div style={{ display: 'flex', justifyContent: 'center', gap: '12px', marginBottom: '24px' }}>
-            {[0, 1, 2, 3].map(i => (
-              <div key={i} style={{
-                width: '16px',
-                height: '16px',
-                borderRadius: '50%',
-                background: i < pin.length ? 'var(--accent-primary)' : 'var(--border-medium)',
-                transition: 'all 0.2s'
-              }} />
-            ))}
+          <button
+            type="button"
+            onClick={() => attemptLogin(pin)}
+            className="btn btn-primary"
+            style={{ width: '100%', padding: '13px', borderRadius: '999px', fontSize: '0.98rem', fontWeight: 700 }}
+          >
+            Crear Administrador (Enter) <ArrowRight size={17} />
+          </button>
+        </div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '22px', width: '100%', maxWidth: '920px' }}>
+          {/* Fila Horizontal de Tarjetas de Usuario */}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '20px', flexWrap: 'wrap', width: '100%' }}>
+            {staffList.map((u, idx) => {
+              const isSelected = idx === Math.min(selectedIndex, staffList.length - 1);
+              const needsPin = Boolean(u.pin && !skipPinLogin);
+
+              return (
+                <div
+                  key={u.id}
+                  onClick={() => {
+                    if (isSelected) {
+                      if (!needsPin) forceLogin(u);
+                    } else {
+                      setSelectedIndex(idx);
+                      setPin('');
+                      setError('');
+                    }
+                  }}
+                  className={`ll-user-card ${isSelected ? 'is-selected' : ''}`}
+                  style={{
+                    width: isSelected ? '310px' : '195px',
+                    padding: isSelected ? '26px 24px' : '22px 18px',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    gap: '12px',
+                    opacity: isSelected ? 1 : 0.78,
+                  }}
+                >
+                  <div
+                    style={{
+                      width: isSelected ? '68px' : '56px',
+                      height: isSelected ? '68px' : '56px',
+                      borderRadius: '50%',
+                      background: isSelected ? 'var(--accent-primary)' : 'var(--bg-app)',
+                      border: isSelected ? '3px solid rgba(99, 102, 241, 0.28)' : '2px solid var(--border-medium)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      transition: 'all 0.2s ease',
+                    }}
+                  >
+                    <User size={isSelected ? 30 : 24} color={isSelected ? '#FFFFFF' : 'var(--text-secondary)'} />
+                  </div>
+
+                  <div style={{ textAlign: 'center' }}>
+                    <div style={{ fontSize: isSelected ? '1.12rem' : '0.98rem', fontWeight: 800, color: 'var(--text-primary)', textTransform: 'capitalize' }}>
+                      {u.name}
+                    </div>
+                    <div style={{ fontSize: '0.78rem', color: isSelected ? 'var(--accent-primary)' : 'var(--text-muted)', fontWeight: 600, marginTop: '2px' }}>
+                      {u.role === 'admin' ? 'Administrador' : 'Cajero'}
+                    </div>
+                  </div>
+
+                  {/* Despliegue limpio del PIN únicamente dentro de la tarjeta activa */}
+                  {isSelected && (
+                    <div
+                      style={{
+                        width: '100%',
+                        paddingTop: '14px',
+                        marginTop: '4px',
+                        borderTop: '1px solid var(--border-light)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        gap: '12px',
+                      }}
+                    >
+                      {needsPin ? (
+                        <>
+                          <div className={shaking ? 'll-pin-shake' : ''} style={{ display: 'flex', gap: '10px', justifyContent: 'center' }}>
+                            {[0, 1, 2, 3].map((slot) => {
+                              const filled = slot < pin.length;
+                              const active = slot === pin.length;
+                              return (
+                                <div
+                                  key={slot}
+                                  style={{
+                                    width: '48px',
+                                    height: '52px',
+                                    borderRadius: '12px',
+                                    border: `2px solid ${active ? 'var(--accent-primary)' : filled ? 'var(--accent-primary)' : 'var(--border-medium)'}`,
+                                    background: 'var(--bg-app)',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    boxShadow: active ? '0 0 0 3px rgba(99, 102, 241, 0.22)' : 'none',
+                                    transition: 'all 0.15s ease',
+                                  }}
+                                >
+                                  {filled ? (
+                                    <div style={{ width: '11px', height: '11px', borderRadius: '50%', background: 'var(--accent-primary)' }} />
+                                  ) : active ? (
+                                    <div style={{ width: '2px', height: '20px', background: 'var(--accent-primary)', borderRadius: '2px', opacity: 0.85 }} />
+                                  ) : null}
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                            Escribe tu PIN en el teclado {staffList.length > 1 ? '· ← → cambiar usuario' : ''}
+                          </span>
+                        </>
+                      ) : (
+                        <span style={{ fontSize: '0.82rem', color: 'var(--accent-success)', fontWeight: 700 }}>
+                          Acceso directo sin PIN activado
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
 
-          <div style={{ 
-            display: 'grid', 
-            gridTemplateColumns: 'repeat(3, 1fr)', 
-            gap: '12px',
-            maxWidth: '280px',
-            margin: '0 auto'
-          }}>
-            {[1, 2, 3, 4, 5, 6, 7, 8, 9].map(num => (
-              <button
-                key={num}
-                type="button"
-                onClick={() => handleKeyPress(num.toString())}
-                style={{
-                  height: '60px',
-                  borderRadius: '50%',
-                  border: '1px solid var(--border-medium)',
-                  background: 'var(--bg-card)',
-                  color: 'var(--text-primary)',
-                  fontSize: '1.25rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}
-              >
-                {num}
-              </button>
-            ))}
-            <div />
-            <button
-              type="button"
-              onClick={() => handleKeyPress('0')}
+          {error && (
+            <div
               style={{
-                height: '60px',
-                borderRadius: '50%',
-                border: '1px solid var(--border-medium)',
-                background: 'var(--bg-card)',
-                color: 'var(--text-primary)',
-                fontSize: '1.25rem',
-                fontWeight: 600,
-                cursor: 'pointer',
+                padding: '10px 16px',
+                borderRadius: '10px',
+                background: 'var(--accent-danger-light)',
+                color: 'var(--accent-danger)',
+                fontSize: '0.85rem',
+                fontWeight: 700,
                 display: 'flex',
                 alignItems: 'center',
-                justifyContent: 'center'
+                gap: '8px',
               }}
             >
-              0
-            </button>
+              <AlertCircle size={16} /> {error}
+            </div>
+          )}
+
+          {/* Botón Principal + Teclado Táctil Opcional */}
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px', width: '100%', maxWidth: '300px' }}>
             <button
               type="button"
-              onClick={handleDelete}
-              style={{
-                height: '60px',
-                borderRadius: '50%',
-                border: 'none',
-                background: 'transparent',
-                color: 'var(--text-secondary)',
-                fontSize: '1rem',
-                fontWeight: 600,
-                cursor: 'pointer'
-              }}
+              onClick={() => attemptLogin(pin)}
+              className="btn btn-primary"
+              style={{ width: '100%', padding: '13px 24px', borderRadius: '999px', fontSize: '1rem', fontWeight: 700 }}
             >
-              Borrar
+              Entrar (Enter) <ArrowRight size={18} />
             </button>
+
+            {userNeedsPin && (
+              <button
+                type="button"
+                onClick={() => setShowTouchKeypad((v) => !v)}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: 'var(--text-secondary)',
+                  fontSize: '0.82rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  textDecoration: 'underline',
+                  textUnderlineOffset: '3px',
+                }}
+              >
+                <Keyboard size={14} />
+                {showTouchKeypad ? 'Ocultar teclado táctil' : 'Mostrar teclado táctil'}
+              </button>
+            )}
           </div>
 
-          <button 
-            type="submit" 
-            className="btn btn-primary" 
-            style={{ width: '100%', marginTop: '24px', height: '48px', fontSize: '1.1rem' }}
-          >
-            {isFirstTime ? 'Crear Administrador' : 'Entrar'}
-          </button>
-          
-        </form>
-      </div>
+          {/* Teclado táctil compacto (solo visible si el cliente lo abre) */}
+          {userNeedsPin && showTouchKeypad && (
+            <div
+              className="card animate-pop"
+              style={{
+                padding: '14px',
+                display: 'grid',
+                gridTemplateColumns: 'repeat(3, 64px)',
+                gap: '8px',
+              }}
+            >
+              {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  onClick={() => pushDigit(String(n))}
+                  className="btn btn-outline"
+                  style={{ height: '48px', fontSize: '1.15rem', fontWeight: 700 }}
+                >
+                  {n}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => { setPin(''); setError(''); }}
+                className="btn btn-outline"
+                style={{ height: '48px', fontSize: '0.85rem', fontWeight: 700, color: 'var(--text-secondary)' }}
+              >
+                C
+              </button>
+              <button
+                type="button"
+                onClick={() => pushDigit('0')}
+                className="btn btn-outline"
+                style={{ height: '48px', fontSize: '1.15rem', fontWeight: 700 }}
+              >
+                0
+              </button>
+              <button
+                type="button"
+                onClick={popDigit}
+                className="btn btn-outline"
+                style={{ height: '48px', color: 'var(--accent-danger)' }}
+                title="Borrar dígito"
+              >
+                <Delete size={18} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

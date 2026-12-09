@@ -15,6 +15,43 @@ export function normalizeString(str: string): string {
 }
 
 /**
+ * Determina si una consulta tiene estructura de código de barras / SKU
+ * (por ejemplo, una secuencia numérica o alfanumérica compacta con dígitos).
+ * En esos casos NO debe usarse coincidencia difusa para no devolver productos equivocados.
+ */
+export function isBarcodeLikeQuery(rawQuery: string): boolean {
+  const q = String(rawQuery || '').trim();
+  if (!q || /\s/.test(q)) return false;
+  // Código puramente numérico de 4 o más dígitos (EAN-8, EAN-13, UPC, CODE128 numérico, etc.)
+  if (/^\d{4,}$/.test(q)) return true;
+  // Código/SKU compacto alfanumérico sin espacios con al menos 3 dígitos (ej. SKU-001, OEM-12345, RP-0001)
+  if (/^[A-Za-z0-9\-_.]{5,}$/.test(q) && (q.match(/\d/g)?.length ?? 0) >= 3) return true;
+  return false;
+}
+
+/**
+ * Busca coincidencia exacta por código de barras, SKU o código de referencia.
+ */
+export function findExactBarcodeMatch<T extends Record<string, any>>(
+  items: T[],
+  rawQuery: string,
+  codeKeys: string[] = ['code', 'sku', 'referenceCode']
+): T | null {
+  const q = String(rawQuery || '').trim().toLowerCase();
+  if (!q || !items || items.length === 0) return null;
+
+  for (const item of items) {
+    for (const key of codeKeys) {
+      const val = item?.[key];
+      if (val !== undefined && val !== null && String(val).trim().toLowerCase() === q) {
+        return item;
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Calcula la distancia de Levenshtein entre dos cadenas para tolerancia a fallos ortográficos
  */
 export function levenshtein(a: string, b: string): number {
@@ -49,10 +86,9 @@ export function levenshtein(a: string, b: string): number {
  * Determina el máximo de errores (typos) permitidos según la longitud de la palabra
  */
 function maxAllowedTypos(length: number): number {
-  if (length <= 2) return 0;
-  if (length <= 4) return 1;
-  if (length <= 7) return 2;
-  return 3;
+  if (length <= 3) return 0;
+  if (length <= 5) return 1;
+  return 2;
 }
 
 export interface SearchOptions<T> {
@@ -60,14 +96,15 @@ export interface SearchOptions<T> {
   threshold?: number;
 }
 
+const CODE_FIELD_SET = new Set(['code', 'sku', 'referenceCode', 'id']);
+
 /**
- * Motor de búsqueda inteligente de última generación para POS e Inventario.
- * Características:
- * 1. Búsqueda instantánea en tiempo real sin requerir terminar la palabra.
- * 2. Tolerancia a errores de escritura (typos / mala ortografía).
- * 3. Insensible a tildes y mayúsculas/minúsculas ("jabon" encuentra "Jabón").
- * 4. Búsqueda por múltiples palabras en cualquier orden ("cola 2l" encuentra "Coca Cola 2L").
- * 5. Coincidencias prioritarias por código de barras / SKU.
+ * Motor de búsqueda inteligente para POS e Inventario.
+ * Reglas clave:
+ * 1. Para códigos de barra / SKUs: coincidencia ESTRICTA (exacta o prefijo exacto de código).
+ *    Si el código no existe, devuelve [] y JAMÁS devuelve otro producto parecido.
+ * 2. Para búsquedas por texto (nombre, categoría, suplidor): insensible a tildes/mayúsculas,
+ *    multi-palabra en cualquier orden y tolerancia controlada a errores tipográficos.
  */
 export function smartSearch<T extends Record<string, any>>(
   items: T[],
@@ -78,9 +115,11 @@ export function smartSearch<T extends Record<string, any>>(
   if (!query || query.trim() === '') return items;
 
   const rawQuery = query.trim();
+  const rawLower = rawQuery.toLowerCase();
   const normQuery = normalizeString(rawQuery);
-  if (!normQuery) return items;
+  if (!normQuery) return [];
 
+  const isCodeQuery = isBarcodeLikeQuery(rawQuery);
   const queryTokens = normQuery.split(' ').filter(Boolean);
 
   // Mapa para puntajes calculados
@@ -90,28 +129,33 @@ export function smartSearch<T extends Record<string, any>>(
   for (const item of items) {
     let bestScore = 0;
 
-    // Obtener valores de texto del ítem normalizados
-    const fieldValues: string[] = [];
+    const textFieldValues: string[] = [];
     let exactCodeMatch = false;
     let codeStartsWith = false;
+    let codeContainsStrict = false;
 
     for (const key of keys) {
-      const val = item[key as string];
-      if (val !== undefined && val !== null) {
-        const strVal = String(val);
-        // Comprobar código de barras directo
-        if (key === 'code' || key === 'sku' || key === 'referenceCode' || key === 'id') {
-          if (strVal.toLowerCase() === rawQuery.toLowerCase()) {
-            exactCodeMatch = true;
-          } else if (strVal.toLowerCase().startsWith(rawQuery.toLowerCase())) {
-            codeStartsWith = true;
-          }
+      const strKey = String(key);
+      const val = item[strKey];
+      if (val === undefined || val === null) continue;
+      const strVal = String(val).trim();
+      if (!strVal) continue;
+
+      if (CODE_FIELD_SET.has(strKey)) {
+        const lowerVal = strVal.toLowerCase();
+        if (lowerVal === rawLower) {
+          exactCodeMatch = true;
+        } else if (lowerVal.startsWith(rawLower)) {
+          codeStartsWith = true;
+        } else if (rawLower.length >= 4 && lowerVal.includes(rawLower)) {
+          codeContainsStrict = true;
         }
-        fieldValues.push(normalizeString(strVal));
+      } else {
+        textFieldValues.push(normalizeString(strVal));
       }
     }
 
-    const combinedText = fieldValues.join(' ');
+    const combinedText = textFieldValues.join(' ');
     const itemWords = combinedText.split(' ').filter(Boolean);
 
     // 1. Coincidencia exacta de código (Máxima prioridad en POS para lectores)
@@ -119,58 +163,61 @@ export function smartSearch<T extends Record<string, any>>(
       bestScore = 2000;
     } else if (codeStartsWith) {
       bestScore = 1500;
+    } else if (isCodeQuery) {
+      // Para códigos de barras / SKUs: NUNCA usar búsqueda difusa (Levenshtein ni Fuse).
+      // Solo aceptar coincidencia literal en el código o aparición literal en el nombre (ej. año "2019").
+      if (codeContainsStrict && rawLower.length <= 7) {
+        bestScore = 1100;
+      } else if (rawLower.length <= 6 && combinedText.includes(normQuery)) {
+        bestScore = 900;
+      }
     } else if (combinedText.startsWith(normQuery)) {
       // 2. Comienza con la frase exacta
       bestScore = 1200;
     } else if (combinedText.includes(normQuery)) {
       // 3. Contiene la subcadena completa exacta
-      bestScore = 1000 - (combinedText.indexOf(normQuery) * 2);
+      bestScore = 1000 - combinedText.indexOf(normQuery) * 2;
     } else {
-      // 4. Búsqueda por tokens (palabras individuales):
-      // Permite buscar palabras en desorden y con palabras incompletas o errores
+      // 4. Búsqueda por tokens (palabras individuales) solo sobre campos de texto
       let allTokensMatched = true;
       let tokenScoreSum = 0;
 
       for (const token of queryTokens) {
         let tokenMatched = false;
         let tokenScore = 0;
+        const tokenIsNumeric = /^\d+$/.test(token);
 
         for (const word of itemWords) {
-          // Token exacto
           if (word === token) {
             tokenMatched = true;
             tokenScore = Math.max(tokenScore, 100);
             break;
           }
-          // Palabra empieza con el token (búsqueda de prefijo instantánea)
           if (word.startsWith(token)) {
             tokenMatched = true;
             tokenScore = Math.max(tokenScore, 80 + (token.length / word.length) * 10);
             continue;
           }
-          // Palabra contiene el token
-          if (word.includes(token)) {
+          if (!tokenIsNumeric && word.includes(token)) {
             tokenMatched = true;
             tokenScore = Math.max(tokenScore, 60);
             continue;
           }
-          // Tolerancia a typos (Levenshtein) si el token tiene al menos 3 caracteres
-          if (token.length >= 3) {
+          // Tolerancia a typos (Levenshtein) SOLO para palabras alfabéticas (jamás para números/códigos)
+          if (!tokenIsNumeric && token.length >= 4 && !/^\d+$/.test(word)) {
             const allowedDist = maxAllowedTypos(token.length);
-            // Compara contra la palabra completa
             const dist = levenshtein(token, word);
             if (dist <= allowedDist) {
               tokenMatched = true;
-              tokenScore = Math.max(tokenScore, 50 - (dist * 10));
+              tokenScore = Math.max(tokenScore, 50 - dist * 10);
               continue;
             }
-            // Compara también con el prefijo de la palabra
             if (word.length >= token.length) {
               const wordPrefix = word.slice(0, token.length);
               const prefixDist = levenshtein(token, wordPrefix);
               if (prefixDist <= allowedDist) {
                 tokenMatched = true;
-                tokenScore = Math.max(tokenScore, 45 - (prefixDist * 10));
+                tokenScore = Math.max(tokenScore, 45 - prefixDist * 10);
                 continue;
               }
             }
@@ -196,40 +243,44 @@ export function smartSearch<T extends Record<string, any>>(
     }
   }
 
-  // 5. Capa de respaldo con Fuse.js (con ignoreLocation: true) para capturar cualquier otro caso complejo
-  try {
-    const fuseKeys = keys.map(k => {
-      const strK = String(k);
-      if (strK === 'name') return { name: strK, weight: 0.6 };
-      if (strK === 'code' || strK === 'sku' || strK === 'referenceCode') return { name: strK, weight: 0.3 };
-      return { name: strK, weight: 0.1 };
-    });
+  // 5. Capa de respaldo con Fuse.js SOLO para búsquedas de texto (NUNCA para códigos de barras)
+  if (!isCodeQuery && normQuery.length >= 3) {
+    try {
+      const textOnlyKeys = keys
+        .map((k) => String(k))
+        .filter((strK) => !CODE_FIELD_SET.has(strK))
+        .map((strK) => ({
+          name: strK,
+          weight: strK === 'name' ? 0.75 : 0.25,
+        }));
 
-    const fuse = new Fuse(items, {
-      keys: fuseKeys,
-      threshold: 0.55,          // Permisivo para tolerar typos fuertes
-      ignoreLocation: true,     // CRUCIAL: busca en cualquier parte de la cadena sin penalización
-      distance: 100,
-      findAllMatches: true,
-      minMatchCharLength: 1,
-      includeScore: true
-    });
+      if (textOnlyKeys.length > 0) {
+        const fuse = new Fuse(items, {
+          keys: textOnlyKeys,
+          threshold: 0.32, // Preciso: tolera typos leves en nombres sin traer artículos ajenos
+          ignoreLocation: true,
+          distance: 80,
+          findAllMatches: false,
+          minMatchCharLength: 2,
+          includeScore: true,
+        });
 
-    const fuseResults = fuse.search(normQuery);
-    for (const res of fuseResults) {
-      if (!matchedItemSet.has(res.item)) {
-        // Puntuación de Fuse escalada (0 a 1 -> invertido)
-        const fuseScore = Math.max(10, Math.round((1 - (res.score || 0)) * 400));
-        scoredItems.push({ item: res.item, score: fuseScore });
-        matchedItemSet.add(res.item);
+        const fuseResults = fuse.search(normQuery);
+        for (const res of fuseResults) {
+          if (!matchedItemSet.has(res.item)) {
+            const fuseScore = Math.max(10, Math.round((1 - (res.score || 0)) * 400));
+            scoredItems.push({ item: res.item, score: fuseScore });
+            matchedItemSet.add(res.item);
+          }
+        }
       }
+    } catch {
+      // Fuse fallback silencioso
     }
-  } catch (e) {
-    // Fuse fallback silencioso
   }
 
   // Ordenar por puntuación descendente
   scoredItems.sort((a, b) => b.score - a.score);
 
-  return scoredItems.map(s => s.item);
+  return scoredItems.map((s) => s.item);
 }

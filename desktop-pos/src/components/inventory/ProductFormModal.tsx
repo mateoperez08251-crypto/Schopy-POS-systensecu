@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { X, Save, Barcode, RefreshCw } from 'lucide-react';
 import SupplierSelect from '../suppliers/SupplierSelect';
 import { generateUniqueBarcode } from '../../utils/barcodeUtils';
-import { createScanDetector } from '../../utils/scanDetector';
+import { createScanDetector, classifyScannedPayload, extractProductNameFromQr } from '../../utils/scanDetector';
 import { useBusiness } from '../../context/BusinessContext';
 import { getCategoriesStorageKey, predictCategory } from '../../config/businessTypes';
 
@@ -100,29 +100,88 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
 
   const formDataRef = useRef(formData);
   formDataRef.current = formData;
+  const isCategoryOpenRef = useRef(isCategoryOpen);
+  isCategoryOpenRef.current = isCategoryOpen;
+  const isSubmittingRef = useRef(isSubmitting);
+  isSubmittingRef.current = isSubmitting;
 
-  // Con el formulario abierto, el lector llena el código sin importar dónde esté el cursor.
+  // Escaneo inteligente: distingue código de barras 1D vs código QR (que suele traer el nombre del producto)
+  // y respeta el campo donde el usuario colocó el cursor.
   useEffect(() => {
     if (!isOpen) return;
     const detector = createScanDetector();
     let formBeforeScan: Product | null = null;
+    let fieldAtScanStart: string | null = null;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (isCategoryOpenRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          setIsCategoryOpen(false);
+          return;
+        }
+        if (!isSubmittingRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+        }
+        return;
+      }
+
       if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
       const { isFirstKey, code } = detector.push(e.key, e.timeStamp);
-      if (isFirstKey) formBeforeScan = formDataRef.current;
-      // Al editar un producto existente, un escaneo no debe cambiarle el código.
-      if (code && formBeforeScan && !formBeforeScan.id) {
-        e.preventDefault(); // Sin esto, el Enter del lector guardaría el producto.
+      if (isFirstKey) {
+        formBeforeScan = formDataRef.current;
+        const active = document.activeElement as HTMLElement | null;
+        fieldAtScanStart = active?.getAttribute?.('data-scan-field') || null;
+      }
+
+      if (code && formBeforeScan) {
+        e.preventDefault(); // Evitar que el Enter del escáner envíe el formulario accidentalmente.
         e.stopPropagation();
-        // Volver al estado previo quita lo que el lector tecleó en el campo enfocado.
-        setFormData({ ...formBeforeScan, code });
+
+        const payloadKind = classifyScannedPayload(code);
+        const currentField =
+          fieldAtScanStart ||
+          (document.activeElement as HTMLElement | null)?.getAttribute?.('data-scan-field') ||
+          null;
+
+        // 1. Si el cursor está en Cód. Referencia, siempre respetar ese campo
+        if (currentField === 'referenceCode') {
+          setFormData({ ...formBeforeScan, referenceCode: code });
+          formBeforeScan = null;
+          fieldAtScanStart = null;
+          return;
+        }
+
+        // 2. Si el escaneo es un QR con nombre/texto O el usuario puso el cursor en Nombre (y ya tiene código o escanea texto)
+        const shouldGoToName =
+          payloadKind === 'qr-text' ||
+          (currentField === 'name' && Boolean(String(formBeforeScan.code || '').trim()));
+
+        if (shouldGoToName) {
+          const cleanName = extractProductNameFromQr(code);
+          const nextCat = predictCategory(config, cleanName, formBeforeScan.category);
+          setFormData({ ...formBeforeScan, name: cleanName, category: nextCat });
+          formBeforeScan = null;
+          fieldAtScanStart = null;
+          return;
+        }
+
+        // 3. Código de barras 1D: llenar `code` (al editar un producto existente solo si el cursor está explícitamente en `code`)
+        if (!formBeforeScan.id || currentField === 'code') {
+          setFormData({ ...formBeforeScan, code });
+        }
+
+        formBeforeScan = null;
+        fieldAtScanStart = null;
       }
     };
 
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [isOpen]);
+  }, [isOpen, config, onClose]);
 
   if (!isOpen) return null;
 
@@ -140,9 +199,9 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
       // Normalizar datos completos evitando campos undefined que rechazaría Firestore
       const normalizedProduct: any = {
         ...formData,
-        name: (formData.name || '').trim(),
-        code: (formData.code || '').trim(),
-        referenceCode: (formData.referenceCode || '').trim(),
+        name: String(formData.name ?? '').trim(),
+        code: String(formData.code ?? '').trim(),
+        referenceCode: String(formData.referenceCode ?? '').trim(),
         category: formData.category || 'General',
         supplier: formData.supplier || '',
         price: safeNum(formData.price, 0),
@@ -228,10 +287,14 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
             
             {/* Nombre del Producto */}
             <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '8px' }}>
-              <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Nombre del {productLabel}</label>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Nombre del {productLabel}</label>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Escanea QR aquí para llenar el nombre</span>
+              </div>
               <input 
                 type="text" 
                 required
+                data-scan-field="name"
                 value={formData.name}
                 onChange={e => handleNameChange(e.target.value)}
                 placeholder={`Ej. ${config.labels.productExample}`}
@@ -256,6 +319,7 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
                 <input 
                   type="text" 
                   required
+                  data-scan-field="code"
                   value={formData.code}
                   onChange={e => setFormData({...formData, code: e.target.value})}
                   placeholder="Escanea o escribe"
@@ -267,6 +331,7 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
                 <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Cód. Referencia (Opcional)</label>
                 <input 
                   type="text" 
+                  data-scan-field="referenceCode"
                   value={formData.referenceCode || ''}
                   onChange={e => setFormData({...formData, referenceCode: e.target.value})}
                   placeholder="Ej. OEM-12345"

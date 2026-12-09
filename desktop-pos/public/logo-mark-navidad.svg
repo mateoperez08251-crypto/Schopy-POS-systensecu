@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="54 6 436 436" width="512" height="512">
+  <defs>
+    <linearGradient id="emeraldMarkX" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="cyanSparkMarkX" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="santaRed" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#EF4444"/>
+      <stop offset="100%" stop-color="#B91C1C"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Logo original Schopy (cubo S + factura + código de barras) -->
+  <path fill-rule="evenodd" fill="url(#emeraldMarkX)" d="M250 88 L396 172 L250 256 L104 172 Z M250 119 L342 172 L250 225 L158 172 Z"/>
+  <path fill="url(#emeraldMarkX)" d="M104 190 L250 274 L250 308 L138 244 L138 272 L250 336 L250 436 L104 352 L104 318 L216 382 L216 354 L104 290 Z"/>
+  <polygon points="250,274 396,190 396,352 250,436" fill="#F8FAFC" stroke="#1E293B" stroke-width="5" stroke-linejoin="round"/>
+  <polygon points="274,288 370,233 370,245 274,300" fill="#0F172A"/>
+  <polygon points="274,310 350,266 350,278 274,322" fill="#0F172A"/>
+  <polygon points="274,332 370,277 370,289 274,344" fill="#0F172A"/>
+  <polygon points="274,358 284,352 284,398 274,404" fill="#0F172A"/>
+  <polygon points="290,349 296,345 296,391 290,395" fill="#0F172A"/>
+  <polygon points="302,342 313,336 313,382 302,388" fill="#0F172A"/>
+  <polygon points="319,332 325,329 325,375 319,378" fill="#0F172A"/>
+  <polygon points="331,325 342,319 342,365 331,371" fill="#0F172A"/>
+  <polygon points="348,315 354,312 354,358 348,361" fill="#0F172A"/>
+  <polygon points="360,308 370,303 370,349 360,354" fill="#0F172A"/>
+  <path d="M430 60 C434 86 442 94 468 98 C442 102 434 110 430 136 C426 110 418 102 392 98 C418 94 426 86 430 60 Z" fill="url(#cyanSparkMarkX)"/>
+
+  <!-- Gorro de Santa sobre el vértice superior -->
+  <path d="M196 98 C206 62 236 30 286 22 C312 18 330 30 338 52 C322 46 306 50 300 66 C296 78 302 92 306 100 Z" fill="url(#santaRed)" stroke="#7F1D1D" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M286 22 C312 18 330 30 338 52" fill="none" stroke="#FCA5A5" stroke-width="4" stroke-linecap="round" opacity="0.55"/>
+  <rect x="186" y="88" width="132" height="28" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="3" transform="rotate(-6 252 102)"/>
+  <circle cx="340" cy="56" r="17" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="3"/>
+
+  <!-- Ramita de acebo -->
+  <path d="M96 392 C110 372 132 370 146 380 C136 384 128 394 126 406 C116 398 106 396 96 392 Z" fill="#15803D"/>
+  <path d="M150 412 C140 392 146 372 162 364 C162 376 168 386 178 392 C166 396 156 402 150 412 Z" fill="#166534"/>
+  <circle cx="146" cy="398" r="9" fill="#DC2626"/>
+  <circle cx="160" cy="406" r="8" fill="#EF4444"/>
+  <circle cx="138" cy="410" r="7" fill="#B91C1C"/>
+</svg>

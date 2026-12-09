@@ -5,8 +5,9 @@ import { ShieldAlert, FileText, Play, Image as ImageIcon } from 'lucide-react-na
 import { useTheme } from '../../context/ThemeContext';
 import Animated, { FadeInUp } from 'react-native-reanimated';
 import { Image } from 'expo-image';
-import { collection, query, orderBy, limit, onSnapshot } from 'firebase/firestore';
+import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { db } from '../../firebase/config';
+import { useAuth } from '../../context/AuthContext';
 
 interface Evidence {
   id: string;
@@ -20,15 +21,21 @@ interface Evidence {
 
 export default function MonitorScreen() {
   const { colors, theme } = useTheme();
+  const { user } = useAuth();
   const [evidences, setEvidences] = useState<Evidence[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
-    // Escuchar evidencias en tiempo real
-    const q = query(collection(db, 'ai_evidences'), orderBy('timestamp', 'desc'), limit(20));
-    
+    if (!user?.uid) return;
+    // Solo las evidencias de ESTA empresa; se ordena en el teléfono para no requerir índice compuesto.
+    const q = query(collection(db, 'ai_evidences'), where('companyId', '==', user.uid));
+
     const unsubscribe = onSnapshot(q, (snapshot) => {
-      const data = snapshot.docs.map(doc => {
+      const time = (t: any) => (t?.toDate ? t.toDate().getTime() : new Date(t || 0).getTime()) || 0;
+      const latest = [...snapshot.docs]
+        .sort((a, b) => time(b.data().timestamp) - time(a.data().timestamp))
+        .slice(0, 20);
+      const data = latest.map(doc => {
         const docData = doc.data();
         return {
           id: doc.id,
@@ -49,7 +56,7 @@ export default function MonitorScreen() {
     });
 
     return () => unsubscribe();
-  }, []);
+  }, [user?.uid]);
 
   const formatTime = (ts: any) => {
     if (!ts) return '';

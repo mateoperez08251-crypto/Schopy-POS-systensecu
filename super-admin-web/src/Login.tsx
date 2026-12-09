@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import { signInWithEmailAndPassword } from 'firebase/auth';
 import { auth } from './firebase';
-import { Shield } from 'lucide-react';
+import { Mail, Lock, Eye, EyeOff, ArrowRight, AlertCircle } from 'lucide-react';
+import { SUPER_ADMIN_EMAIL } from './companyService';
 
 interface LoginProps {
   onLogin: () => void;
@@ -10,13 +11,15 @@ interface LoginProps {
 const Login: React.FC<LoginProps> = ({ onLogin }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const passwordRef = useRef<HTMLInputElement>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (email !== 'mateoperez08251@gmail.com') {
-      setError('Acceso denegado. Solo el Super Admin puede entrar.');
+    if (email.trim().toLowerCase() !== SUPER_ADMIN_EMAIL) {
+      setError('Acceso denegado. Solo la cuenta maestra puede entrar.');
       return;
     }
 
@@ -24,9 +27,9 @@ const Login: React.FC<LoginProps> = ({ onLogin }) => {
     setError('');
 
     try {
-      await signInWithEmailAndPassword(auth, email, password);
+      await signInWithEmailAndPassword(auth, email.trim(), password);
       onLogin();
-    } catch (err: any) {
+    } catch {
       setError('Credenciales incorrectas.');
     } finally {
       setLoading(false);
@@ -34,51 +37,144 @@ const Login: React.FC<LoginProps> = ({ onLogin }) => {
   };
 
   return (
-    <div style={{
-      minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center',
-      background: '#0f172a', color: 'white', fontFamily: 'system-ui, sans-serif'
-    }}>
-      <div style={{
-        background: '#1e293b', padding: '40px', borderRadius: '16px',
-        width: '100%', maxWidth: '400px', boxShadow: '0 10px 25px rgba(0,0,0,0.5)'
-      }}>
-        <div style={{ textAlign: 'center', marginBottom: '32px' }}>
-          <Shield size={48} color="#ef4444" style={{ marginBottom: '16px' }} />
-          <h1 style={{ margin: 0, fontSize: '24px' }}>Super Admin Panel</h1>
-          <p style={{ color: '#94a3b8', margin: '8px 0 0 0' }}>Acceso Restringido</p>
+    <div
+      style={{
+        minHeight: '100vh',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        background: 'radial-gradient(ellipse 65% 40% at 50% 0%, rgba(6, 182, 212, 0.12), transparent 70%), var(--bg-app)',
+        padding: '24px',
+      }}
+    >
+      <div className="tac-frame tac-fade" style={{ width: '100%', maxWidth: '420px', overflow: 'hidden' }}>
+        {/* Header Táctico */}
+        <div
+          style={{
+            padding: '16px 22px',
+            borderBottom: '1px solid var(--grid-line)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            background: 'var(--bg-elevated)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <img
+              src="/logo-mark.svg"
+              alt="Schopy Control"
+              style={{ width: '32px', height: '32px', display: 'block', flexShrink: 0, objectFit: 'contain' }}
+            />
+            <span className="mono" style={{ fontWeight: 700, fontSize: '0.88rem', letterSpacing: '0.06em' }}>
+              SCHOPY // CONTROL
+            </span>
+          </div>
+          <span className="tac-badge tac-badge-demo">CMD</span>
         </div>
 
-        {error && <div style={{ background: '#ef444422', color: '#ef4444', padding: '12px', borderRadius: '8px', marginBottom: '20px', fontSize: '14px', textAlign: 'center' }}>{error}</div>}
+        <div style={{ padding: '30px 26px' }}>
+          <div style={{ marginBottom: '24px' }}>
+            <h1 style={{ fontSize: '1.35rem', fontWeight: 700, letterSpacing: '-0.02em' }}>Acceso Maestro</h1>
+            <p className="mono" style={{ color: 'var(--text-secondary)', marginTop: '6px', fontSize: '0.74rem' }}>
+              CONSOLA DE CLIENTES · INGRESOS · PREMIUM · TELEMETRÍA
+            </p>
+          </div>
 
-        <form onSubmit={handleSubmit}>
-          <div style={{ marginBottom: '20px' }}>
-            <label style={{ display: 'block', marginBottom: '8px', color: '#cbd5e1', fontSize: '14px' }}>Correo Maestro</label>
-            <input 
-              type="email" 
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              style={{ width: '100%', padding: '12px', background: '#0f172a', border: '1px solid #334155', borderRadius: '8px', color: 'white', boxSizing: 'border-box' }}
-              required 
-            />
-          </div>
-          <div style={{ marginBottom: '32px' }}>
-            <label style={{ display: 'block', marginBottom: '8px', color: '#cbd5e1', fontSize: '14px' }}>Contraseña</label>
-            <input 
-              type="password" 
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              style={{ width: '100%', padding: '12px', background: '#0f172a', border: '1px solid #334155', borderRadius: '8px', color: 'white', boxSizing: 'border-box' }}
-              required 
-            />
-          </div>
-          <button 
-            type="submit" 
-            disabled={loading}
-            style={{ width: '100%', padding: '14px', background: '#ef4444', color: 'white', border: 'none', borderRadius: '8px', fontSize: '16px', fontWeight: 'bold', cursor: 'pointer', opacity: loading ? 0.7 : 1 }}
-          >
-            {loading ? 'Verificando...' : 'Entrar'}
-          </button>
-        </form>
+          {error && (
+            <div
+              style={{
+                background: 'var(--accent-danger-soft)',
+                border: '1px solid rgba(255, 69, 58, 0.45)',
+                color: 'var(--accent-danger)',
+                padding: '10px 12px',
+                borderRadius: '4px',
+                marginBottom: '18px',
+                fontSize: '0.82rem',
+                fontWeight: 600,
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+              }}
+            >
+              <AlertCircle size={15} />
+              {error}
+            </div>
+          )}
+
+          <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <div>
+              <label className="mono" style={{ display: 'block', marginBottom: '6px', color: 'var(--text-secondary)', fontSize: '0.72rem', fontWeight: 600 }}>
+                CORREO MAESTRO
+              </label>
+              <div style={{ position: 'relative' }}>
+                <Mail size={15} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+                <input
+                  type="email"
+                  autoFocus
+                  className="tac-input"
+                  style={{ paddingLeft: '36px' }}
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !password) {
+                      e.preventDefault();
+                      passwordRef.current?.focus();
+                    }
+                  }}
+                  placeholder={SUPER_ADMIN_EMAIL}
+                  required
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mono" style={{ display: 'block', marginBottom: '6px', color: 'var(--text-secondary)', fontSize: '0.72rem', fontWeight: 600 }}>
+                CONTRASEÑA
+              </label>
+              <div style={{ position: 'relative' }}>
+                <Lock size={15} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+                <input
+                  ref={passwordRef}
+                  type={showPassword ? 'text' : 'password'}
+                  className="tac-input"
+                  style={{ paddingLeft: '36px', paddingRight: '40px' }}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  required
+                />
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={() => setShowPassword((v) => !v)}
+                  style={{
+                    position: 'absolute',
+                    right: '10px',
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'var(--text-muted)',
+                    cursor: 'pointer',
+                    display: 'flex',
+                  }}
+                >
+                  {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="tac-btn tac-btn-cyan"
+              style={{ width: '100%', padding: '12px', fontSize: '0.82rem', marginTop: '6px' }}
+            >
+              {loading ? 'VERIFICANDO...' : 'ENTRAR AL PANEL (ENTER)'}
+              {!loading && <ArrowRight size={15} />}
+            </button>
+          </form>
+        </div>
       </div>
     </div>
   );

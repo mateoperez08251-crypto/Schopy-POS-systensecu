@@ -5,8 +5,10 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { useAuth } from '../context/AuthContext';
 import { addReceivingLocal } from '../firebase/localReceivingsService';
-import { updateInventoryItem } from '../firebase/inventoryService';
+import { updateInventoryItem, adjustInventoryStock } from '../firebase/inventoryService';
 import { filterSuppliers } from '../utils/suppliers';
+import { smartSearch, isBarcodeLikeQuery, findExactBarcodeMatch } from '../utils/searchEngine';
+import { addPdfHeaderLogo } from '../utils/storeLogo';
 
 const NewReceiving = ({ inventory, setInventory, suppliers, showToast }: { inventory: any[], setInventory: (inv: any[]) => void, suppliers: any[], showToast?: (m: string, t?: 'success'|'error') => void }) => {
   const navigate = useNavigate();
@@ -19,8 +21,29 @@ const NewReceiving = ({ inventory, setInventory, suppliers, showToast }: { inven
 
   const [productSearch, setProductSearch] = useState('');
   const [showProductDropdown, setShowProductDropdown] = useState(false);
+  const productSearchRef = React.useRef<HTMLInputElement>(null);
+  const supplierSearchRef = React.useRef<HTMLInputElement>(null);
   
   const [items, setItems] = useState<any[]>([]);
+
+  React.useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (productSearch.trim() !== '' || showProductDropdown) {
+        e.preventDefault();
+        setProductSearch('');
+        setShowProductDropdown(false);
+        productSearchRef.current?.focus();
+      } else if (supplierSearch.trim() !== '' || showSupplierDropdown) {
+        e.preventDefault();
+        setSupplierSearch('');
+        setShowSupplierDropdown(false);
+        supplierSearchRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [productSearch, showProductDropdown, supplierSearch, showSupplierDropdown]);
 
   React.useEffect(() => {
     if (location.state) {
@@ -41,7 +64,10 @@ const NewReceiving = ({ inventory, setInventory, suppliers, showToast }: { inven
 
   // Derived state
   const filteredSuppliers = filterSuppliers(suppliers, supplierSearch);
-  const filteredProducts = inventory.filter(p => p.name.toLowerCase().includes(productSearch.toLowerCase()) || (p.code && p.code.toLowerCase().includes(productSearch.toLowerCase())));
+  const filteredProducts = React.useMemo(() => {
+    if (!productSearch.trim()) return [];
+    return smartSearch(inventory, productSearch, ['name', 'code', 'referenceCode', 'category']).slice(0, 12);
+  }, [inventory, productSearch]);
 
   const handleSelectSupplier = (supplier: any) => {
     setSelectedSupplier(supplier);
@@ -70,7 +96,25 @@ const NewReceiving = ({ inventory, setInventory, suppliers, showToast }: { inven
 
   const totalCost = items.reduce((sum, item) => sum + (item.quantity * item.cost), 0);
 
+  // Evita que un doble clic sume el stock dos veces
+  const savingRef = React.useRef(false);
+  const [isSaving, setIsSaving] = useState(false);
   const handleSave = async () => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setIsSaving(true);
+    try {
+      await doSave();
+    } catch (error) {
+      console.error('Error guardando la entrada:', error);
+      if (showToast) showToast('Error al guardar la entrada de mercancía', 'error');
+    } finally {
+      savingRef.current = false;
+      setIsSaving(false);
+    }
+  };
+
+  const doSave = async () => {
     if (!selectedSupplier) {
       alert("Debes seleccionar un proveedor.");
       return;
@@ -88,19 +132,22 @@ const NewReceiving = ({ inventory, setInventory, suppliers, showToast }: { inven
         const isPackage = receivedItem.entryType === 'package';
         const addedUnits = isPackage ? receivedItem.quantity * (receivedItem.unitsPerPackage || 1) : receivedItem.quantity;
         
+        const newCost = isPackage ? receivedItem.cost / (receivedItem.unitsPerPackage || 1) : receivedItem.cost;
         const updatedProduct = {
           ...invProduct,
-          stock: (invProduct.stock || 0) + addedUnits,
-          costPrice: isPackage ? receivedItem.cost / (receivedItem.unitsPerPackage || 1) : receivedItem.cost,
+          stock: (Number(invProduct.stock) || 0) + addedUnits,
+          costPrice: newCost,
           supplier: selectedSupplier.name
         };
-        
+
         updatedInventory[invIndex] = updatedProduct;
-        
-        // Guardar en Firebase
+
+        // Guardar en Firebase: solo costo/proveedor como datos, y el stock como SUMA atómica
+        // (antes se escribía el producto completo con un stock calculado de una lista vieja).
         if (updatedProduct.id) {
           try {
-            await updateInventoryItem(updatedProduct.id, updatedProduct);
+            await updateInventoryItem(updatedProduct.id, { costPrice: newCost, supplier: selectedSupplier.name });
+            await adjustInventoryStock(updatedProduct.id, Number(addedUnits) || 0);
           } catch (error) {
             console.error("Error actualizando producto en FB:", error);
           }
@@ -125,18 +172,8 @@ const NewReceiving = ({ inventory, setInventory, suppliers, showToast }: { inven
     // Generar PDF
     const doc = new jsPDF();
     
-    // Cargar logo
-    const img = new Image();
-    img.src = '/app-icon.png';
-    await new Promise((resolve) => {
-      img.onload = resolve;
-      img.onerror = resolve;
-    });
-    
-    // Configuración inicial y marca de agua / estilo corporativo (Monocromático Profesional)
-    try {
-      doc.addImage(img, 'PNG', 14, 10, 18, 18);
-    } catch (e) {}
+    // Logo global de la tienda (con fallback a /app-icon.png)
+    await addPdfHeaderLogo(doc, userData?.logoUrl, 14, 10, 18, 18);
 
     doc.setTextColor(0, 0, 0);
     doc.setFontSize(18);
@@ -256,6 +293,7 @@ const NewReceiving = ({ inventory, setInventory, suppliers, showToast }: { inven
             <div style={{ position: 'relative' }}>
               <Search size={20} color="var(--text-muted)" style={{ position: 'absolute', left: '16px', top: '50%', transform: 'translateY(-50%)', zIndex: 1 }} />
               <input 
+                ref={supplierSearchRef}
                 type="text" placeholder="Buscar por nombre o RNC..." 
                 style={{ 
                   width: '100%', height: '54px', paddingLeft: '48px', paddingRight: '16px',
@@ -377,7 +415,8 @@ const NewReceiving = ({ inventory, setInventory, suppliers, showToast }: { inven
           <div style={{ position: 'relative', maxWidth: '500px' }}>
             <Search size={20} color="var(--text-muted)" style={{ position: 'absolute', left: '16px', top: '50%', transform: 'translateY(-50%)', zIndex: 1 }} />
             <input 
-              type="text" placeholder="Buscar producto por nombre o código..." 
+              ref={productSearchRef}
+              type="text" placeholder="Buscar producto por nombre o código (ESC para limpiar)..." 
               style={{ 
                 width: '100%', height: '54px', paddingLeft: '48px', paddingRight: '16px',
                 backgroundColor: 'var(--bg-app)', border: '1px solid var(--border-light)',
@@ -388,6 +427,24 @@ const NewReceiving = ({ inventory, setInventory, suppliers, showToast }: { inven
               onChange={(e) => {
                 setProductSearch(e.target.value);
                 setShowProductDropdown(true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && productSearch.trim() !== '') {
+                  e.preventDefault();
+                  const trimmed = productSearch.trim();
+                  if (filteredProducts.length > 0) {
+                    if (isBarcodeLikeQuery(trimmed)) {
+                      const exact = findExactBarcodeMatch(filteredProducts, trimmed);
+                      if (exact) handleSelectProduct(exact);
+                      else if (filteredProducts.length === 1) handleSelectProduct(filteredProducts[0]);
+                      else showToast?.(`Código "${trimmed}" no está registrado exactamente`, 'error');
+                    } else {
+                      handleSelectProduct(filteredProducts[0]);
+                    }
+                  } else {
+                    showToast?.(`Código o producto "${trimmed}" no encontrado`, 'error');
+                  }
+                }
               }}
               onFocus={(e) => {
                 e.target.style.boxShadow = '0 0 0 2px var(--accent-primary), 0 0 20px rgba(79, 70, 229, 0.15)';
@@ -549,6 +606,7 @@ const NewReceiving = ({ inventory, setInventory, suppliers, showToast }: { inven
             <button 
               className="btn btn-primary" 
               onClick={handleSave}
+              disabled={isSaving}
               style={{ padding: '0 32px', height: '54px', fontSize: '1rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}
             >
               <Save size={20} /> Guardar Entrada

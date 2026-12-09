@@ -5,6 +5,7 @@ import { subscribeToReceivings, Receiving } from '../firebase/localReceivingsSer
 import { useAuth } from '../context/AuthContext';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { addPdfHeaderLogo } from '../utils/storeLogo';
 import { X, Printer } from 'lucide-react';
 
 const Receivings = ({ suppliers }: { suppliers?: any[] }) => {
@@ -319,16 +320,8 @@ const Receivings = ({ suppliers }: { suppliers?: any[] }) => {
                 onClick={async () => {
                   const doc = new jsPDF();
                   
-                  // Intentar cargar logo
-                  try {
-                    const img = new Image();
-                    img.src = '/app-icon.png';
-                    await new Promise((resolve) => {
-                      img.onload = resolve;
-                      img.onerror = resolve;
-                    });
-                    doc.addImage(img, 'PNG', 14, 10, 18, 18);
-                  } catch (e) { /* sin logo */ }
+                  // Logo global de la tienda (con fallback a /app-icon.png)
+                  await addPdfHeaderLogo(doc, userData?.logoUrl, 14, 10, 18, 18);
                   
                   doc.setTextColor(0, 0, 0);
                   doc.setFontSize(18);

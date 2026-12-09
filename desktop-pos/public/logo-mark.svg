@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="68 48 408 408" width="512" height="512">
+  <defs>
+    <linearGradient id="emeraldMark" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="cyanSparkMark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Cara Superior Isométrica (Marco hueco sin fondo) -->
+  <path
+    fill-rule="evenodd"
+    fill="url(#emeraldMark)"
+    d="M250 88 L396 172 L250 256 L104 172 Z M250 119 L342 172 L250 225 L158 172 Z"
+  />
+
+  <!-- Cara Izquierda Isométrica: S Geométrica Esmeralda -->
+  <path
+    fill="url(#emeraldMark)"
+    d="M104 190 L250 274 L250 308 L138 244 L138 272 L250 336 L250 436 L104 352 L104 318 L216 382 L216 354 L104 290 Z"
+  />
+
+  <!-- Cara Derecha Isométrica: Factura Universal + Código de Barras (borde fino para verse nítida en claro y oscuro) -->
+  <polygon points="250,274 396,190 396,352 250,436" fill="#F8FAFC" stroke="#1E293B" stroke-width="5" stroke-linejoin="round"/>
+
+  <!-- Líneas de Factura -->
+  <polygon points="274,288 370,233 370,245 274,300" fill="#0F172A"/>
+  <polygon points="274,310 350,266 350,278 274,322" fill="#0F172A"/>
+  <polygon points="274,332 370,277 370,289 274,344" fill="#0F172A"/>
+
+  <!-- Código de Barras Isométrico -->
+  <polygon points="274,358 284,352 284,398 274,404" fill="#0F172A"/>
+  <polygon points="290,349 296,345 296,391 290,395" fill="#0F172A"/>
+  <polygon points="302,342 313,336 313,382 302,388" fill="#0F172A"/>
+  <polygon points="319,332 325,329 325,375 319,378" fill="#0F172A"/>
+  <polygon points="331,325 342,319 342,365 331,371" fill="#0F172A"/>
+  <polygon points="348,315 354,312 354,358 348,361" fill="#0F172A"/>
+  <polygon points="360,308 370,303 370,349 360,354" fill="#0F172A"/>
+
+  <!-- Chispa IA Cian Eléctrico -->
+  <path
+    d="M414 66 C418 92 426 100 452 104 C426 108 418 116 414 142 C410 116 402 108 376 104 C402 100 410 92 414 66 Z"
+    fill="url(#cyanSparkMark)"
+  />
+</svg>

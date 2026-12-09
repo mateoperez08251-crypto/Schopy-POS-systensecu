@@ -5,6 +5,7 @@
   --bg-app: #FAFAFB;
   --bg-sidebar: #FFFFFF;
   --bg-card: #FFFFFF;
+  --bg-elevated: #F3F4F6;
   
   --text-primary: #374151; /* Softer dark gray instead of deep black */
   --text-secondary: #6B7280;
@@ -16,6 +17,10 @@
   --accent-success-light: #D1FAE5;
   --accent-danger: #EF4444;
   --accent-danger-light: #FEE2E2;
+  --accent-warning: #F59E0B;
+
+  --chart-bar-muted: #E0E7FF;
+  --chart-bar-mid: #A5B4FC;
   
   --border-light: #F3F4F6;
   --border-medium: #E5E7EB;
@@ -28,6 +33,52 @@
   --radius-md: 12px;
   --radius-lg: 16px;
   --radius-xl: 24px;
+}
+
+.top-icon-btn {
+  padding: 8px;
+  border-radius: 50%;
+  border: 1px solid var(--border-medium);
+  background: var(--bg-card);
+  position: relative;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.18s ease;
+}
+.top-icon-btn:hover {
+  border-color: var(--accent-primary);
+  transform: translateY(-1px);
+}
+
+.theme-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--border-medium);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+.theme-pill-btn:hover {
+  border-color: var(--accent-primary);
+  transform: translateY(-1px);
+}
+
+.top-dropdown-panel {
+  background: var(--bg-card);
+  border: 1px solid var(--border-medium);
+  box-shadow: var(--shadow-lg);
+}
+
+.pos-summary-card {
+  background: var(--bg-app);
 }
 
 * {
@@ -291,22 +342,161 @@ input[type="number"]::-webkit-inner-spin-button {
   100% { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-/* Dark Mode Overrides */
+/* Dark Mode Overrides — Carbon Obsidian Pro Theme */
+html.dark-mode {
+  background-color: #09090B;
+  color-scheme: dark;
+}
+
 body.dark-mode {
-  --bg-app: #0F172A;
-  --bg-sidebar: #1E293B;
-  --bg-card: #1E293B;
-  
+  --bg-app: #09090B;
+  --bg-sidebar: #0D0F14;
+  --bg-card: #14171F;
+  --bg-elevated: #1B202C;
+
   --text-primary: #F8FAFC;
-  --text-secondary: #CBD5E1;
-  --text-muted: #94A3B8;
-  
-  --accent-primary-light: #312E81;
-  --accent-success-light: #064E3B;
-  --accent-danger-light: #7F1D1D;
-  
-  --border-light: #334155;
-  --border-medium: #475569;
+  --text-secondary: #A1A9B8;
+  --text-muted: #6B7280;
+
+  --accent-primary: #6366F1;
+  --accent-primary-light: rgba(129, 140, 248, 0.14);
+  --accent-primary-text: #C7D2FE;
+  --accent-success: #34D399;
+  --accent-success-light: rgba(52, 211, 153, 0.12);
+  --accent-danger: #F87171;
+  --accent-danger-light: rgba(248, 113, 113, 0.13);
+  --accent-warning: #FBBF24;
+
+  --chart-bar-muted: #262C3D;
+  --chart-bar-mid: #6366F1;
+
+  --border-light: rgba(255, 255, 255, 0.075);
+  --border-medium: rgba(255, 255, 255, 0.14);
+
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.45);
+  --shadow-md: 0 10px 26px -6px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --shadow-lg: 0 24px 52px -12px rgba(0, 0, 0, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+
+  background-color: #09090B;
+}
+
+body.dark-mode .main-content {
+  background: radial-gradient(ellipse 75% 32% at 50% -10%, rgba(99, 102, 241, 0.13), transparent 72%), #09090B;
+}
+
+body.dark-mode .sidebar {
+  background: linear-gradient(180deg, #0E1016 0%, #0A0B0F 100%);
+  border-right: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow: 4px 0 24px rgba(0, 0, 0, 0.5);
+}
+
+body.dark-mode .nav-item {
+  color: #9CA3AF;
+  position: relative;
+}
+
+body.dark-mode .nav-item:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: #F8FAFC;
+}
+
+body.dark-mode .nav-item.active {
+  background: linear-gradient(90deg, rgba(99, 102, 241, 0.24) 0%, rgba(99, 102, 241, 0.07) 100%);
+  color: #C7D2FE !important;
+  box-shadow: inset 3px 0 0 #818CF8, inset 0 0 0 1px rgba(129, 140, 248, 0.22);
+}
+
+body.dark-mode .card {
+  background: linear-gradient(180deg, #161A23 0%, #12151D 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 10px 26px -8px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+}
+
+body.dark-mode .card:hover {
+  border-color: rgba(129, 140, 248, 0.24);
+  box-shadow: 0 16px 34px -10px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+body.dark-mode .pos-summary-card {
+  background: linear-gradient(180deg, #181D29 0%, #11141C 100%) !important;
+  border-color: rgba(129, 140, 248, 0.24) !important;
+  box-shadow: 0 16px 38px -10px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(129, 140, 248, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+body.dark-mode .top-icon-btn,
+body.dark-mode .theme-pill-btn {
+  background: #14171F;
+  border-color: rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+body.dark-mode .top-icon-btn:hover,
+body.dark-mode .theme-pill-btn:hover {
+  background: #1C202C;
+  border-color: rgba(129, 140, 248, 0.55);
+}
+
+body.dark-mode .top-dropdown-panel {
+  background: rgba(18, 21, 29, 0.96) !important;
+  backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  box-shadow: 0 24px 56px -10px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.07) !important;
+}
+
+body.dark-mode .btn-outline {
+  background: #171B24;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  color: var(--text-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+body.dark-mode .btn-outline:hover {
+  background: #202634;
+  border-color: rgba(129, 140, 248, 0.45);
+}
+
+body.dark-mode .btn-primary {
+  background: linear-gradient(135deg, #6366F1 0%, #7C6FFF 100%);
+  color: #FFFFFF;
+  box-shadow: 0 6px 20px -4px rgba(99, 102, 241, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+body.dark-mode .btn-primary:hover {
+  background: linear-gradient(135deg, #5558E6 0%, #6E61F5 100%);
+  box-shadow: 0 8px 24px -4px rgba(99, 102, 241, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+
+body.dark-mode input:focus,
+body.dark-mode select:focus,
+body.dark-mode textarea:focus {
+  border-color: #818CF8 !important;
+  box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.22);
+}
+
+body.dark-mode table thead {
+  background: #1A1E2A !important;
+}
+
+body.dark-mode table thead th {
+  color: #9CA3AF !important;
+  border-bottom-color: rgba(255, 255, 255, 0.1) !important;
+  letter-spacing: 0.02em;
+}
+
+body.dark-mode table tbody tr {
+  border-bottom-color: rgba(255, 255, 255, 0.055) !important;
+}
+
+body.dark-mode table tbody tr:hover {
+  background: rgba(129, 140, 248, 0.07) !important;
+}
+
+body.dark-mode ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+}
+body.dark-mode ::-webkit-scrollbar-thumb:hover {
+  background: rgba(129, 140, 248, 0.45);
 }
 
 /* ========================================================
@@ -316,24 +506,18 @@ body.dark-mode input,
 body.dark-mode select,
 body.dark-mode textarea {
   color: var(--text-primary);
-  background-color: var(--bg-card);
-  border-color: var(--border-medium);
+  background-color: #0D0F15;
+  border-color: rgba(255, 255, 255, 0.13);
 }
 
 body.dark-mode input::placeholder,
 body.dark-mode textarea::placeholder {
-  color: var(--text-muted);
+  color: #6B7280;
 }
 
 body.dark-mode select option {
-  background-color: #1E293B !important;
+  background-color: #14171F !important;
   color: #F8FAFC !important;
-}
-
-body.dark-mode .card {
-  background-color: var(--bg-card);
-  color: var(--text-primary);
-  border-color: var(--border-light);
 }
 
 /* ========================================================
@@ -447,7 +631,7 @@ body.dark-mode .modal-overlay select option,
 body.dark-mode .checkout-modal-overlay select option,
 body.dark-mode .checkout-modal select option,
 body.dark-mode div[style*="position: fixed"] select option {
-  background-color: #1E293B !important;
+  background-color: #14171F !important;
   color: #F8FAFC !important;
 }
 
@@ -509,7 +693,7 @@ body.dark-mode {
   /* Calendarios, relojes y barras de scroll nativos también pasan a oscuro. */
   color-scheme: dark;
   /* El indigo de botones no se lee como texto sobre fondos oscuros. */
-  --accent-primary-text: #A5B4FC;
+  --accent-primary-text: #C7D2FE;
 }
 
 /* Los botones no heredan color por defecto. :where() deja la especificidad mínima
@@ -1238,4 +1422,58 @@ body.dark-mode .recharts-legend-item-text {
   65%, 80%, 88%, 96% { transform: rotate(0.5deg) }
   50%, 75%, 84%, 92% { transform: rotate(-0.5deg) }
   0%, 50%, 100% { transform: rotate(0) }
+}
+
+/* ========================================================
+   Scoped Styles: Login Tarjetas Minimalistas + Guía Interactiva
+   ======================================================== */
+@keyframes llPinShake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-8px); }
+  40% { transform: translateX(8px); }
+  60% { transform: translateX(-6px); }
+  80% { transform: translateX(6px); }
+}
+
+.ll-pin-shake {
+  animation: llPinShake 0.36s ease-in-out;
+}
+
+.ll-user-card {
+  background: var(--bg-card);
+  border: 2px solid var(--border-light);
+  border-radius: 20px;
+  box-shadow: var(--shadow-md);
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.24s ease, box-shadow 0.24s ease, opacity 0.24s ease;
+}
+
+.ll-user-card:hover {
+  transform: translateY(-4px);
+  border-color: var(--accent-primary);
+  box-shadow: var(--shadow-lg);
+}
+
+.ll-user-card.is-selected {
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 4px rgba(99, 102, 241, 0.16), var(--shadow-lg);
+  transform: translateY(-6px);
+}
+
+@keyframes guidePulseRing {
+  0% { box-shadow: 0 0 0 0 rgba(99, 102, 241, 0.65), 0 0 24px rgba(99, 102, 241, 0.45); }
+  70% { box-shadow: 0 0 0 12px rgba(99, 102, 241, 0), 0 0 28px rgba(99, 102, 241, 0.55); }
+  100% { box-shadow: 0 0 0 0 rgba(99, 102, 241, 0), 0 0 24px rgba(99, 102, 241, 0.45); }
+}
+
+@keyframes guideArrowBounce {
+  0%, 100% { transform: translateX(0); }
+  50% { transform: translateX(-6px); }
+}
+
+.guide-spotlight-ring {
+  animation: guidePulseRing 1.7s infinite ease-out;
+}
+
+.guide-arrow-bounce {
+  animation: guideArrowBounce 1.1s infinite ease-in-out;
 }
