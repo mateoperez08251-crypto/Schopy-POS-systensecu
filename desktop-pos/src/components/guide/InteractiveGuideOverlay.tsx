@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, Check, X, Sparkles } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, X, Compass } from 'lucide-react';
 import { useVoiceAssistant } from '../../context/VoiceAssistantContext';
 
 interface RectBox {
@@ -190,11 +190,11 @@ const InteractiveGuideOverlay: React.FC = () => {
               color: 'var(--accent-primary)',
               background: 'var(--accent-primary-light)',
               padding: '3px 9px',
-              borderRadius: '999px',
+              borderRadius: '6px',
             }}
           >
-            <Sparkles size={13} />
-            Paso {stepIndex + 1} de {totalSteps} · {activeGuide.name}
+            <Compass size={13} />
+            Paso {stepIndex + 1} de {totalSteps} — {activeGuide.name}
           </div>
           <button
             type="button"

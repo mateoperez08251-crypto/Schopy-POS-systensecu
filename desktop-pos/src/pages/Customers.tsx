@@ -1,13 +1,12 @@
 import React, { useMemo, useState } from 'react';
-import { Search, Plus, Filter, MoreVertical, User, Mail, Phone, MapPin, Users, FileText, Tag, CreditCard, AlertTriangle } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { Search, Plus, Filter, MoreVertical, User, Mail, Phone, MapPin, Users, FileText, Tag, CreditCard } from 'lucide-react';
 import CustomerFormModal from '../components/customers/CustomerFormModal';
 import CustomerPricesModal from '../components/customers/CustomerPricesModal';
-import CustomerCreditsModal from '../components/customers/CustomerCreditsModal';
 import { useAuth } from '../context/AuthContext';
 import { addCustomer, deleteCustomer, updateCustomer } from '../firebase/customersService';
 import { logAuditEvent } from '../firebase/auditService';
-import { getSaleBalanceDue, isCreditOverdue, isCreditSale, roundMoney, saleBelongsToCustomer } from '../utils/creditHelpers';
-import { toDayKey } from '../utils/dateRanges';
+import { getSaleBalanceDue, isCreditSale, roundMoney } from '../utils/creditHelpers';
 
 const Customers = ({
   customers,
@@ -21,42 +20,16 @@ const Customers = ({
   salesHistory?: any[];
   showToast?: (m: string, t?: 'success' | 'error' | 'info') => void;
 }) => {
+  const navigate = useNavigate();
   const { userData, companyId, currentUser } = useAuth();
   const currency = userData?.currency || '$';
   const [searchTerm, setSearchTerm] = useState('');
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editingCustomer, setEditingCustomer] = useState<any | null>(null);
   const [statusFilter, setStatusFilter] = useState('Todos');
   const [showFilters, setShowFilters] = useState(false);
   const [activeMenu, setActiveMenu] = useState<string | null>(null);
   const [pricesCustomer, setPricesCustomer] = useState<any | null>(null);
-  const [creditsCustomer, setCreditsCustomer] = useState<any | null>(null);
-
-  const todayIso = toDayKey(new Date());
-
-  // Saldo pendiente por cobrar calculado en vivo por cliente
-  const creditSummaryByCustomer = useMemo(() => {
-    const map = new Map<string, { balance: number; pendingCount: number; totalCreditSales: number; hasOverdue: boolean }>();
-    const activeCreditSales = salesHistory.filter((s) => s.status !== 'returned' && isCreditSale(s));
-
-    customers.forEach((c) => {
-      let balance = 0;
-      let pendingCount = 0;
-      let totalCreditSales = 0;
-      let hasOverdue = false;
-      activeCreditSales.forEach((sale) => {
-        if (!saleBelongsToCustomer(sale, c)) return;
-        totalCreditSales += 1;
-        const bal = getSaleBalanceDue(sale);
-        if (bal > 0) {
-          balance = roundMoney(balance + bal);
-          pendingCount += 1;
-          if (isCreditOverdue(sale, todayIso)) hasOverdue = true;
-        }
-      });
-      map.set(c.id, { balance, pendingCount, totalCreditSales, hasOverdue });
-    });
-    return map;
-  }, [customers, salesHistory, todayIso]);
 
   const totalAccountsReceivable = useMemo(
     () =>
@@ -69,26 +42,38 @@ const Customers = ({
   );
 
   const handleAddCustomer = async (data: any) => {
-    if (!userData?.companyId) return;
-
-    const newCustomer = {
-      name: data.name,
-      documentId: data.documentId,
-      email: data.email,
-      phone: data.phone,
-      address: data.address,
-      points: 0,
-      status: 'Activo',
-      registeredDate: new Date().toISOString().split('T')[0]
-    };
+    const cid = userData?.companyId || companyId || 'local';
+    if (!cid) return;
 
     try {
-      await addCustomer(userData.companyId, newCustomer);
-      if (showToast) showToast('Cliente agregado exitosamente', 'success');
+      if (editingCustomer && editingCustomer.id) {
+        await updateCustomer(editingCustomer.id, {
+          name: data.name,
+          documentId: data.documentId,
+          email: data.email,
+          phone: data.phone,
+          address: data.address,
+        });
+        if (showToast) showToast('Cliente actualizado exitosamente', 'success');
+      } else {
+        const newCustomer = {
+          name: data.name,
+          documentId: data.documentId,
+          email: data.email,
+          phone: data.phone,
+          address: data.address,
+          points: 0,
+          status: 'Activo',
+          registeredDate: new Date().toISOString().split('T')[0]
+        };
+        await addCustomer(cid, newCustomer);
+        if (showToast) showToast('Cliente agregado exitosamente', 'success');
+      }
       setIsModalOpen(false);
+      setEditingCustomer(null);
     } catch (error) {
       console.error(error);
-      if (showToast) showToast('Error al agregar el cliente', 'error');
+      if (showToast) showToast('Error al guardar el cliente', 'error');
     }
   };
 
@@ -121,11 +106,9 @@ const Customers = ({
   const filteredCustomers = customers.filter(c => {
     const matchesSearch =
       String(c.name || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-      String(c.documentId || '').toLowerCase().includes(searchTerm.toLowerCase());
+      String(c.documentId || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      String(c.phone || '').toLowerCase().includes(searchTerm.toLowerCase());
     if (!matchesSearch) return false;
-    if (statusFilter === 'Con Crédito') {
-      return (creditSummaryByCustomer.get(c.id)?.balance || 0) > 0;
-    }
     return statusFilter === 'Todos' || c.status === statusFilter;
   });
 
@@ -136,34 +119,31 @@ const Customers = ({
           <h1 style={{ fontSize: '1.75rem', fontWeight: 800, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '12px' }}>
             <Users size={28} color="var(--accent-primary)" /> Directorio de Clientes
           </h1>
-          <p style={{ color: 'var(--text-secondary)', marginTop: '4px' }}>Gestiona clientes, precios únicos y cuentas por cobrar a crédito</p>
+          <p style={{ color: 'var(--text-secondary)', marginTop: '4px' }}>Administra tus clientes registrados y sus precios personalizados</p>
         </div>
         <div style={{ display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
-          {totalAccountsReceivable > 0 && (
-            <button
-              type="button"
-              onClick={() => setStatusFilter(statusFilter === 'Con Crédito' ? 'Todos' : 'Con Crédito')}
-              style={{
-                padding: '9px 14px',
-                borderRadius: '10px',
-                border: '1px solid #D97706',
-                background: statusFilter === 'Con Crédito' ? '#D97706' : 'rgba(217, 119, 6, 0.1)',
-                color: statusFilter === 'Con Crédito' ? '#FFFFFF' : '#B45309',
-                fontWeight: 700,
-                fontSize: '0.84rem',
-                cursor: 'pointer',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '7px',
-              }}
-            >
-              <CreditCard size={16} /> Por Cobrar: {currency}{totalAccountsReceivable.toFixed(2)}
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => navigate('/credit-accounts')}
+            className="btn btn-outline"
+            style={{
+              borderColor: totalAccountsReceivable > 0 ? 'var(--accent-warning)' : 'var(--border-medium)',
+              color: totalAccountsReceivable > 0 ? 'var(--accent-warning)' : 'var(--text-primary)',
+              fontWeight: 700,
+            }}
+          >
+            <CreditCard size={16} />
+            {totalAccountsReceivable > 0
+              ? `Cuentas por Cobrar (${currency}${totalAccountsReceivable.toFixed(2)})`
+              : 'Cuentas por Cobrar'}
+          </button>
           <button 
             className="btn btn-primary" 
             style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
-            onClick={() => setIsModalOpen(true)}
+            onClick={() => {
+              setEditingCustomer(null);
+              setIsModalOpen(true);
+            }}
           >
             <Plus size={18} /> Nuevo Cliente
           </button>
@@ -222,12 +202,12 @@ const Customers = ({
               background: 'var(--bg-card)', borderRadius: '12px', border: '1px solid var(--border-light)',
               boxShadow: '0 10px 25px rgba(0,0,0,0.1)', zIndex: 10, width: '150px', overflow: 'hidden'
             }}>
-              {['Todos', 'Con Crédito', 'Activo', 'Inactivo'].map((status, idx, arr) => (
+              {['Todos', 'Activo', 'Inactivo'].map((status, idx, arr) => (
                 <div key={status} onClick={() => { setStatusFilter(status); setShowFilters(false); }}
                   style={{
                     padding: '12px 16px', cursor: 'pointer', fontSize: '0.9rem', fontWeight: 500,
                     color: statusFilter === status ? 'var(--accent-primary)' : 'var(--text-primary)',
-                    background: statusFilter === status ? 'rgba(79, 70, 229, 0.05)' : 'transparent',
+                    background: statusFilter === status ? 'var(--accent-primary-light)' : 'transparent',
                     borderBottom: idx < arr.length - 1 ? '1px solid var(--border-light)' : 'none'
                   }}
                   className="hover:bg-[var(--bg-app)]"
@@ -246,10 +226,8 @@ const Customers = ({
             No se encontraron clientes con esos datos.
           </div>
         ) : (
-          filteredCustomers.map(customer => {
-            const cred = creditSummaryByCustomer.get(customer.id) || { balance: 0, pendingCount: 0, totalCreditSales: 0, hasOverdue: false };
-            return (
-            <div key={customer.id} className="card animate-item" style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          filteredCustomers.map(customer => (
+            <div key={customer.id} className="card" style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
               <div className="flex-between" style={{ alignItems: 'flex-start' }}>
                 <div style={{ display: 'flex', gap: '12px' }}>
                   <div style={{ width: '48px', height: '48px', borderRadius: '12px', background: 'var(--bg-app)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
@@ -275,15 +253,6 @@ const Customers = ({
                     }}>
                       <div
                         onClick={() => {
-                          setCreditsCustomer(customer);
-                          setActiveMenu(null);
-                        }}
-                        style={{ padding: '10px 16px', fontSize: '0.85rem', cursor: 'pointer', borderBottom: '1px solid var(--border-light)' }} className="hover:bg-[var(--bg-app)]"
-                      >
-                        Créditos / Abonar
-                      </div>
-                      <div
-                        onClick={() => {
                           setPricesCustomer(customer);
                           setActiveMenu(null);
                         }}
@@ -293,8 +262,9 @@ const Customers = ({
                       </div>
                       <div
                         onClick={() => {
-                           if (showToast) showToast('Función de editar próximamente', 'info');
-                           setActiveMenu(null);
+                          setEditingCustomer(customer);
+                          setIsModalOpen(true);
+                          setActiveMenu(null);
                         }}
                         style={{ padding: '10px 16px', fontSize: '0.85rem', cursor: 'pointer', borderBottom: '1px solid var(--border-light)' }} className="hover:bg-[var(--bg-app)]"
                       >
@@ -344,58 +314,35 @@ const Customers = ({
                 )}
               </div>
 
-              <div style={{ marginTop: 'auto', paddingTop: '14px', borderTop: '1px solid var(--border-light)', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div>
-                    <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Saldo a Crédito</p>
-                    <p style={{ fontSize: '1.1rem', fontWeight: 800, color: cred.balance > 0 ? (cred.hasOverdue ? 'var(--accent-danger)' : '#D97706') : 'var(--accent-success)' }}>
-                      {currency}{cred.balance.toFixed(2)}
-                    </p>
-                  </div>
-                  <div style={{ textAlign: 'right' }}>
-                    <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Puntos</p>
-                    <p style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--accent-primary)' }}>
-                      {(Number(customer.points) || 0).toLocaleString()} pts
-                    </p>
-                  </div>
+              <div style={{ marginTop: 'auto', paddingTop: '12px', borderTop: '1px solid var(--border-light)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
+                <div>
+                  <p style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>Puntos acumulados</p>
+                  <p style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--accent-primary)', fontVariantNumeric: 'tabular-nums' }}>
+                    {(Number(customer.points) || 0).toLocaleString()} pts
+                  </p>
                 </div>
-
                 <button
                   type="button"
-                  onClick={() => setCreditsCustomer(customer)}
+                  onClick={() => setPricesCustomer(customer)}
                   className="btn btn-outline"
-                  style={{
-                    width: '100%',
-                    padding: '8px 12px',
-                    fontSize: '0.82rem',
-                    fontWeight: 700,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '7px',
-                    borderColor: cred.balance > 0 ? (cred.hasOverdue ? 'var(--accent-danger)' : '#D97706') : 'var(--border-medium)',
-                    color: cred.balance > 0 ? (cred.hasOverdue ? 'var(--accent-danger)' : '#B45309') : 'var(--text-primary)',
-                    background: cred.balance > 0 ? 'rgba(245, 158, 11, 0.08)' : 'var(--bg-app)',
-                  }}
+                  style={{ padding: '7px 12px', fontSize: '0.8rem', fontWeight: 700 }}
                 >
-                  {cred.hasOverdue ? <AlertTriangle size={15} /> : <CreditCard size={15} />}
-                  {cred.balance > 0
-                    ? `Abonar Crédito (${cred.pendingCount} fact.)`
-                    : cred.totalCreditSales > 0
-                    ? `Ver Historial de Créditos (${cred.totalCreditSales})`
-                    : 'Ver Cuenta de Crédito'}
+                  <Tag size={14} /> Precios únicos
                 </button>
               </div>
             </div>
-            );
-          })
+          ))
         )}
       </div>
 
       <CustomerFormModal 
         isOpen={isModalOpen} 
-        onClose={() => setIsModalOpen(false)} 
+        onClose={() => {
+          setIsModalOpen(false);
+          setEditingCustomer(null);
+        }} 
         onSubmit={handleAddCustomer}
+        initialData={editingCustomer}
       />
 
       {pricesCustomer && (
@@ -407,15 +354,6 @@ const Customers = ({
           onSave={handleSavePrices}
         />
       )}
-
-      <CustomerCreditsModal
-        isOpen={Boolean(creditsCustomer)}
-        onClose={() => setCreditsCustomer(null)}
-        customer={creditsCustomer}
-        salesHistory={salesHistory}
-        currency={currency}
-        showToast={showToast}
-      />
     </div>
   );
 };

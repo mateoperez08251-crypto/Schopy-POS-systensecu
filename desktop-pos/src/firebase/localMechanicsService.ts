@@ -1,41 +1,48 @@
-import { db } from './config';
-import { collection, query, where, onSnapshot, doc, setDoc, updateDoc, deleteDoc } from 'firebase/firestore';
+import {
+  deleteCollectionRecord,
+  subscribeToCollection,
+  upsertCollectionRecord,
+} from '../services/repository';
 
 const COLLECTION_NAME = 'mechanics';
 
 export const subscribeToMechanics = (companyId: string, callback: (data: any[]) => void) => {
-  const q = query(collection(db, COLLECTION_NAME), where('companyId', '==', companyId));
-  
-  return onSnapshot(q, (snapshot) => {
-    const items = snapshot.docs.map(d => ({
-      id: d.id,
-      ...d.data()
-    }));
-    callback(items);
-  }, (error) => {
-    console.error("Error subscribing to mechanics:", error);
-  });
+  return subscribeToCollection<any>(COLLECTION_NAME, companyId, callback);
 };
 
 export const addMechanic = async (companyId: string, mechanicData: any) => {
-  const newId = Date.now().toString() + Math.random().toString(36).substr(2, 9);
-  const docRef = doc(db, COLLECTION_NAME, newId);
-  await setDoc(docRef, {
+  const newId = Date.now().toString() + Math.random().toString(36).slice(2, 11);
+  const fullItem = {
     ...mechanicData,
-    companyId,
-    commissionRate: mechanicData.commissionRate || 5,
-    createdAt: new Date().toISOString()
+    id: newId,
+    companyId: companyId || 'local',
+    commissionRate: Number(mechanicData.commissionRate) >= 0 ? Number(mechanicData.commissionRate) : 5,
+    status: mechanicData.status || 'Activo',
+    commissionPayouts: Array.isArray(mechanicData.commissionPayouts) ? mechanicData.commissionPayouts : [],
+    createdAt: new Date().toISOString(),
+  };
+  await upsertCollectionRecord(COLLECTION_NAME, fullItem, {
+    errorLabel: 'No se pudo conectar con la PC Principal por LAN para guardar el mecánico.',
   });
   return newId;
 };
 
 export const updateMechanic = async (id: string, mechanicData: any) => {
-  const { id: _, createdAt, companyId, ...updateData } = mechanicData;
-  const docRef = doc(db, COLLECTION_NAME, id);
-  await updateDoc(docRef, updateData);
+  const { id: _id, createdAt: _createdAt, companyId: _companyId, ...updateData } = mechanicData;
+  await upsertCollectionRecord(
+    COLLECTION_NAME,
+    { id, ...updateData },
+    {
+      isPartialUpdate: true,
+      errorLabel: 'No se pudo conectar con la PC Principal por LAN para actualizar el mecánico.',
+    }
+  );
 };
 
 export const deleteMechanic = async (id: string) => {
-  const docRef = doc(db, COLLECTION_NAME, id);
-  await deleteDoc(docRef);
+  await deleteCollectionRecord(
+    COLLECTION_NAME,
+    id,
+    'No se pudo conectar con la PC Principal por LAN para eliminar el mecánico.'
+  );
 };

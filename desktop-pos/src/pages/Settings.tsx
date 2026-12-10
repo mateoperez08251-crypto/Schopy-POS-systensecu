@@ -14,7 +14,7 @@ import {
   Download,
   Trash2,
   CheckCircle2,
-  Sparkles,
+  BookOpen,
   Lock,
   Languages,
   Snowflake,
@@ -498,7 +498,7 @@ const Settings: React.FC = () => {
                     className="btn btn-outline"
                     style={{ fontSize: '0.8rem', borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)' }}
                   >
-                    <Sparkles size={14} /> Probar Guía Interactiva
+                    <BookOpen size={14} /> Probar Guía Interactiva
                   </button>
                 </div>
               </div>

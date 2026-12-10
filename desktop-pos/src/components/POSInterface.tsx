@@ -1,21 +1,26 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { Search, ShoppingCart, Trash2, Plus, Minus, CreditCard, Banknote, PauseCircle, PlayCircle, Printer, Tag, X, Calendar, MapPin, StickyNote, FileText, History, Users, Star, Briefcase, Wrench, Mic, MicOff, ChevronDown, ChevronUp } from 'lucide-react';
+import { Search, ShoppingCart, Trash2, Plus, Minus, CreditCard, Banknote, PauseCircle, PlayCircle, Printer, Tag, X, Calendar, MapPin, StickyNote, FileText, History, Wrench, Mic, MicOff, ChevronDown, ChevronUp, Phone, UserPlus, Car, ShieldCheck, Truck, ClipboardList } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useBusiness } from '../context/BusinessContext';
+import { isFractionalUnit } from '../config/businessTypes';
 import { useVoiceAssistant } from '../context/VoiceAssistantContext';
 import { searchByRnc } from '../utils/rncLookup';
+import { printQuoteTicket } from '../utils/ticketPrinter';
 
 import { logAuditEvent } from '../firebase/auditService';
 import { subscribeToMechanics } from '../firebase/localMechanicsService';
-import { subscribeToCustomers } from '../firebase/customersService';
+import { addCustomer, subscribeToCustomers } from '../firebase/customersService';
 import { adjustInventoryStock } from '../firebase/inventoryService';
 import { addSale } from '../firebase/localSalesService';
+import { addQuote } from '../firebase/quotesService';
 import { isRepairBarcode, findRepairByCode, getRepairBalance, markRepairDelivered, getLocalRepairs, subscribeToRepairs } from '../firebase/repairsService';
 import type { RepairOrder } from '../firebase/repairsService';
 import { invoke } from '@tauri-apps/api/core';
 import Toast from './Toast';
+import RadixSelect from './ui/RadixSelect';
+import { addMoney, calcLineTotal, mulMoney, subMoney } from '../utils/money';
 import { normalizeString, smartSearch, isBarcodeLikeQuery, findExactBarcodeMatch } from '../utils/searchEngine';
 import { toDayKey } from '../utils/dateRanges';
 import {
@@ -24,13 +29,14 @@ import {
   getSalePaidAmount,
   isCreditSale,
   roundMoney,
+  saleBelongsToCustomer,
   type PaymentChannel,
 } from '../utils/creditHelpers';
 
 const MAX_CUSTOMER_SUGGESTIONS = 6;
 
 const CustomPriceBadge = () => (
-  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '1px 6px', borderRadius: '10px', background: 'rgba(16, 185, 129, 0.12)', color: 'var(--accent-success)', fontSize: '0.7rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
+  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '1px 6px', borderRadius: '4px', background: 'var(--accent-success-light)', color: 'var(--accent-success)', fontSize: '0.7rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
     <Tag size={10} /> Precio único
   </span>
 );
@@ -70,7 +76,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     };
   }, [cart, voiceCtx]);
 
-  const [posAlert, setPosAlert] = useState<{ message: string, type: 'error' | 'warning' } | null>(null);
+  const [posAlert, setPosAlert] = useState<{ message: string, type: 'success' | 'error' | 'warning' } | null>(null);
   const [localHeldCarts, setLocalHeldCarts] = useState<any[][]>([]);
   const heldCarts = voiceCtx ? voiceCtx.heldCarts : localHeldCarts;
   const setHeldCarts = voiceCtx ? voiceCtx.setHeldCarts : setLocalHeldCarts;
@@ -101,13 +107,11 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
   
   const [modifierItem, setModifierItem] = useState<any | null>(null);
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
-  const [paymentMethod, setPaymentMethod] = useState<'Efectivo' | 'Tarjeta' | 'Transferencia' | 'Crédito'>('Efectivo');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentChannel>('Efectivo');
   const [amountReceived, setAmountReceived] = useState<string>('');
   const [quickCash, setQuickCash] = useState<number | null>(null);
+  const [isCreditSaleMode, setIsCreditSaleMode] = useState<boolean>(false);
   const [creditDownPayment, setCreditDownPayment] = useState<string>('');
-  const [creditDownPaymentMethod, setCreditDownPaymentMethod] = useState<PaymentChannel>('Efectivo');
-  const [creditTermDays, setCreditTermDays] = useState<number>(15);
-  const [creditDueDate, setCreditDueDate] = useState<string>(() => addDaysToIsoDate(toDayKey(new Date()), 15));
   const [lastCompletedSale, setLastCompletedSale] = useState<any | null>(null);
   
   // Estado para la entrada manual del producto seleccionado
@@ -119,15 +123,21 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
   const [localClientName, setLocalClientName] = useState('');
   const [localClientAddress, setLocalClientAddress] = useState('');
   const [localClientRnc, setLocalClientRnc] = useState('');
-  const [localInvoiceType, setLocalInvoiceType] = useState<'ticket' | 'consumo' | 'credito'>('ticket');
+  const [clientPhone, setClientPhone] = useState('');
+  const [localInvoiceType, setLocalInvoiceType] = useState<'ticket' | 'consumo' | 'credito'>(isVoucherMode ? 'consumo' : 'ticket');
   const [saleDate, setSaleDate] = useState(() => toDayKey(new Date()));
   const [localSaleNote, setLocalSaleNote] = useState('');
   const [voucherDocument, setVoucherDocument] = useState('');
-  const [showMoreData, setShowMoreData] = useState(isVoucherMode);
+  const [isFormExpanded, setIsFormExpanded] = useState(true);
+  const [isSavingQuickCustomer, setIsSavingQuickCustomer] = useState(false);
 
-  useEffect(() => {
-    if (isVoucherMode) setShowMoreData(true);
-  }, [isVoucherMode]);
+  // Campos adaptativos por tipo de negocio
+  const [vehiclePlate, setVehiclePlate] = useState('');
+  const [saleImei, setSaleImei] = useState('');
+  const [saleWarrantyDays, setSaleWarrantyDays] = useState('');
+  const [prescriptionRef, setPrescriptionRef] = useState('');
+  const [deliveryDriver, setDeliveryDriver] = useState('');
+  const [deliveryFee, setDeliveryFee] = useState('');
 
   const [mechanics, setMechanics] = useState<any[]>([]);
   const [selectedMechanic, setSelectedMechanic] = useState<string>('');
@@ -165,12 +175,20 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
   const selectedCustomer = customers.find(c => c.id === selectedCustomerId);
   const customPrices: Record<string, number> = selectedCustomer?.customPrices || {};
   const customPriceCount = Object.keys(customPrices).length;
+  const selectedCustomerDebt = useMemo(() => {
+    if (!selectedCustomer) return 0;
+    return roundMoney(
+      salesHistory
+        .filter(s => s.status !== 'returned' && isCreditSale(s) && saleBelongsToCustomer(s, selectedCustomer))
+        .reduce((acc, s) => acc + getSaleBalanceDue(s), 0)
+    );
+  }, [selectedCustomer, salesHistory]);
 
   const customerSuggestions = useMemo(() => {
     const term = normalizeString(clientName);
     if (!term) return [];
     return customers
-      .filter(c => normalizeString(c.name || '').includes(term) || normalizeString(c.documentId || '').includes(term))
+      .filter(c => normalizeString(c.name || '').includes(term) || normalizeString(c.documentId || '').includes(term) || normalizeString(c.phone || '').includes(term))
       .slice(0, MAX_CUSTOMER_SUGGESTIONS);
   }, [customers, clientName]);
 
@@ -178,8 +196,54 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     setSelectedCustomerId(customer.id);
     setClientName(customer.name);
     setClientRnc(customer.documentId || '');
+    setClientPhone(customer.phone || '');
     setClientAddress(customer.address || '');
     setShowCustomerList(false);
+  };
+
+  const handleQuickSaveCustomer = async () => {
+    const trimmedName = clientName.trim();
+    if (!trimmedName || isSavingQuickCustomer) return;
+    setIsSavingQuickCustomer(true);
+    try {
+      const newId = await addCustomer(effectiveCompanyId, {
+        name: trimmedName,
+        documentId: clientRnc.trim(),
+        phone: clientPhone.trim(),
+        address: clientAddress.trim(),
+        email: '',
+        points: 0,
+        status: 'Activo',
+        registeredDate: toDayKey(new Date()),
+      });
+      setSelectedCustomerId(newId);
+      setPosAlert({ message: `Cliente "${trimmedName}" guardado en el directorio.`, type: 'success' });
+    } catch (err: any) {
+      setPosAlert({ message: err?.message || 'No se pudo guardar el cliente.', type: 'error' });
+    } finally {
+      setIsSavingQuickCustomer(false);
+    }
+  };
+
+  const resetSaleForm = () => {
+    setClientName('');
+    setSelectedCustomerId('');
+    setClientRnc('');
+    setClientPhone('');
+    setClientAddress('');
+    setSaleNote('');
+    setVoucherDocument('');
+    setInvoiceType(isVoucherMode ? 'consumo' : 'ticket');
+    setSelectedMechanic('');
+    setPriceLevel('normal');
+    setIsCreditSaleMode(false);
+    setCreditDownPayment('');
+    setVehiclePlate('');
+    setSaleImei('');
+    setSaleWarrantyDays('');
+    setPrescriptionRef('');
+    setDeliveryDriver('');
+    setDeliveryFee('');
   };
 
   const getLevelPrice = (product: any, level: string) => {
@@ -212,17 +276,44 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
   }, [priceLevel, selectedCustomerId, customPricesKey]);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const clientNameInputRef = useRef<HTMLInputElement>(null);
 
-  // Motor de búsqueda inteligente ultra-rápido y tolerante a fallos
+  // Motor de búsqueda inteligente ultra-rápido y tolerante a fallos (incluye atributos por rubro)
   const filteredProducts = useMemo(() => {
     if (searchTerm.trim() === '') return [];
     const items = selectedCategory === 'Todos' ? inventory : inventory.filter(p => p.category === selectedCategory);
-    return smartSearch(items, searchTerm, ['name', 'code', 'referenceCode', 'category']);
+    return smartSearch(items, searchTerm, [
+      'name',
+      'code',
+      'referenceCode',
+      'category',
+      'vehicleCompatibility',
+      'imeiSerial',
+      'activeIngredient',
+      'batchNumber',
+      'size',
+      'color',
+      'brand',
+    ]);
   }, [inventory, selectedCategory, searchTerm]);
 
-  const subtotal = cart.reduce((acc, item) => acc + ((item.price * item.quantity) * (1 - (item.discount || 0)/100)), 0);
-  const tax = subtotal * taxRateVal;
-  const total = parseFloat((subtotal + tax).toFixed(2));
+  const subtotal = addMoney(...cart.map((item) => calcLineTotal(item.price, item.quantity, item.discount || 0)));
+  const tax = mulMoney(subtotal, taxRateVal);
+  const deliveryFeeVal = useMemo(() => {
+    if (!hasFeature('delivery') || deliveryFee.trim() === '') return 0;
+    const parsed = parseFloat(deliveryFee);
+    return Number.isFinite(parsed) && parsed > 0 ? roundMoney(parsed) : 0;
+  }, [hasFeature, deliveryFee]);
+  const total = addMoney(subtotal, tax, deliveryFeeVal);
+  const parsedCreditDownPayment = useMemo(() => {
+    if (!isCreditSaleMode || creditDownPayment.trim() === '') return 0;
+    const val = parseFloat(creditDownPayment);
+    return Number.isFinite(val) && val > 0 ? roundMoney(val) : 0;
+  }, [isCreditSaleMode, creditDownPayment]);
+  const creditBalancePreview = useMemo(
+    () => Math.max(0, subMoney(total, Math.min(total, parsedCreditDownPayment))),
+    [total, parsedCreditDownPayment]
+  );
 
   const cancelPendingSelection = () => {
     setPendingItem(null);
@@ -312,14 +403,13 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
           confirmPaymentFromModal();
         } else if (cart.length > 0 && !isCheckoutOpen && !isPaymentModalOpen && !modifierItem) {
           e.preventDefault();
-          // El método elegido en el panel de Resumen se respeta.
-          openPaymentModal();
+          handleCheckoutTrigger();
         }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [cart, pendingItem, pendingQuantity, pendingPrice, isCheckoutOpen, isPaymentModalOpen, modifierItem, showCustomerList, checkoutStep, paymentMethod, amountReceived, creditDownPayment, creditDownPaymentMethod, creditDueDate, creditTermDays, total, filteredProducts, searchTerm, repairsEnabled, clientName, saleNote, effectiveCompanyId]);
+  }, [cart, pendingItem, pendingQuantity, pendingPrice, isCheckoutOpen, isPaymentModalOpen, modifierItem, showCustomerList, checkoutStep, paymentMethod, amountReceived, isCreditSaleMode, creditDownPayment, total, filteredProducts, searchTerm, repairsEnabled, clientName, saleNote, effectiveCompanyId, isVoucherMode, saleDate]);
 
   // --- Servicio técnico: cobrar órdenes de reparación en el POS ---
   const addRepairToCart = (order?: RepairOrder) => {
@@ -372,29 +462,141 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     navigate(location.pathname, { replace: true, state: null });
   }, [repairCheckoutId, repairsEnabled]);
 
+  // En modo Comprobante Fiscal, activar Consumo (B02) automáticamente si estaba en Ticket normal.
+  useEffect(() => {
+    if (isVoucherMode && invoiceType === 'ticket') {
+      setInvoiceType('consumo');
+    }
+  }, [isVoucherMode]);
+
+  // Cargar una cotización guardada desde el Modal de Cotizaciones directo al carrito del POS.
+  const incomingQuote = (location.state as any)?.loadQuote;
+  useEffect(() => {
+    if (!incomingQuote || !Array.isArray(incomingQuote.items)) return;
+    setCart(
+      incomingQuote.items.map((it: any) => ({
+        ...it,
+        quantity: Number(it.quantity) || 1,
+        price: Number(it.price) || 0,
+        regularPrice: Number(it.regularPrice ?? it.price) || 0,
+        discount: Number(it.discount) || 0,
+        note: it.note || '',
+      }))
+    );
+    if (incomingQuote.client && incomingQuote.client !== 'Público General') setClientName(incomingQuote.client);
+    if (incomingQuote.clientRnc) setClientRnc(incomingQuote.clientRnc);
+    if (incomingQuote.clientPhone) setClientPhone(incomingQuote.clientPhone);
+    if (incomingQuote.address) setClientAddress(incomingQuote.address);
+    if (incomingQuote.note) setSaleNote(incomingQuote.note);
+    if (incomingQuote.vehiclePlate) setVehiclePlate(incomingQuote.vehiclePlate);
+    navigate(location.pathname, { replace: true, state: null });
+  }, [incomingQuote]);
+
+  const nextNcfPreview = useMemo(() => {
+    if (!isVoucherMode || invoiceType === 'ticket') return '';
+    try {
+      const settingsStr = localStorage.getItem('schopy_store_settings');
+      const settings = settingsStr ? JSON.parse(settingsStr) : {};
+      if (invoiceType === 'credito') {
+        const seq = settings.ncfCreditoSequence || 1;
+        return `B01${String(seq).padStart(8, '0')}`;
+      }
+      const seq = settings.ncfConsumoSequence || 1;
+      return `B02${String(seq).padStart(8, '0')}`;
+    } catch {
+      return invoiceType === 'credito' ? 'B0100000001' : 'B0200000001';
+    }
+  }, [isVoucherMode, invoiceType, salesHistory.length]);
+
   const addToCart = (product: any) => {
-    if (product.stock <= 5) {
-      setPosAlert({ message: `¡Aviso! Quedan pocas unidades de ${product.name} (Stock: ${product.stock})`, type: 'warning' });
+    const safeStock = Math.max(0, Number(product.stock) || 0);
+    const existingInCart = cart.find(item => item.id === product.id);
+    const nextQty = (Number(existingInCart?.quantity) || 0) + 1;
+    if (safeStock <= 0) {
+      setPosAlert({
+        message: `Sin stock en sistema para ${product.name} (0 uds). La venta se permitirá pero el stock nunca bajará de 0.`,
+        type: 'warning',
+      });
+    } else if (nextQty > safeStock) {
+      setPosAlert({
+        message: `Aviso: ${product.name} solo tiene ${safeStock} ud(s) en sistema (solicitando ${nextQty}). El stock quedará en 0.`,
+        type: 'warning',
+      });
+    } else if (safeStock <= 5) {
+      setPosAlert({ message: `¡Aviso! Quedan pocas unidades de ${product.name} (Stock: ${safeStock})`, type: 'warning' });
     }
     setCart(prev => {
       const exists = prev.find(item => item.id === product.id);
       if (exists) return prev.map(item => item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item);
-      return [...prev, { ...product, price: getPrice(product, priceLevel), regularPrice: getLevelPrice(product, priceLevel), isCustomPrice: getCustomPrice(product) !== null, quantity: 1, discount: 0, note: '' }];
+      return [...prev, { ...product, stock: safeStock, price: getPrice(product, priceLevel), regularPrice: getLevelPrice(product, priceLevel), isCustomPrice: getCustomPrice(product) !== null, quantity: 1, discount: 0, note: '' }];
     });
   };
 
+  const checkProductCompliance = (product: any): boolean => {
+    const todayIso = toDayKey(new Date());
+    const expStr = String(product?.expirationDate || '').trim().slice(0, 10);
+    if (expStr && (hasFeature('expirationBatch') || hasFeature('pharmacyRx'))) {
+      if (expStr <= todayIso) {
+        setPosAlert({
+          message: `Producto vencido (${expStr}): "${product.name}" no debe venderse.`,
+          type: 'error',
+        });
+        return false;
+      }
+      const diffDays = Math.round(
+        (new Date(`${expStr}T12:00:00`).getTime() - new Date(`${todayIso}T12:00:00`).getTime()) / (1000 * 60 * 60 * 24)
+      );
+      if (diffDays <= 30) {
+        setPosAlert({
+          message: `Aviso de vencimiento: "${product.name}" vence el ${expStr} (en ${diffDays} días).`,
+          type: 'warning',
+        });
+      }
+    }
+    if (product?.requiresPrescription && hasFeature('pharmacyRx')) {
+      setPosAlert({
+        message: `"${product.name}" requiere receta médica. Verifica o registra la referencia de receta.`,
+        type: 'warning',
+      });
+    }
+    return true;
+  };
+
   const selectProductForEntry = (product: any) => {
+    if (!checkProductCompliance(product)) return;
     setPendingItem(product);
     setSearchTerm(product.name);
     setPendingQuantity(1);
     setPendingPrice(getPrice(product, priceLevel));
+    if (hasFeature('imeiWarranty')) {
+      if (!saleImei && product.imeiSerial) setSaleImei(String(product.imeiSerial));
+      if (!saleWarrantyDays && Number(product.warrantyDays) > 0) setSaleWarrantyDays(String(product.warrantyDays));
+    }
   };
 
   const addPendingToCart = () => {
     if (!pendingItem) return;
-    
-    if (pendingItem.stock <= 5) {
-      setPosAlert({ message: `¡Aviso! Quedan pocas unidades de ${pendingItem.name} (Stock: ${pendingItem.stock})`, type: 'warning' });
+    if (!checkProductCompliance(pendingItem)) return;
+
+    const cleanQty = isFractionalUnit(pendingItem.unitOfMeasure) || hasFeature('fractionalUnits')
+      ? Math.max(0.01, roundMoney(Number(pendingQuantity) || 1))
+      : Math.max(1, Math.round(Number(pendingQuantity) || 1));
+
+    const safeStock = Math.max(0, Number(pendingItem.stock) || 0);
+    const existingQty = Number(cart.find(item => item.id === pendingItem.id)?.quantity) || 0;
+    const totalRequested = roundMoney(existingQty + cleanQty);
+    if (safeStock <= 0) {
+      setPosAlert({
+        message: `Sin stock en sistema para ${pendingItem.name} (0 uds). El stock no bajará de 0.`,
+        type: 'warning',
+      });
+    } else if (totalRequested > safeStock) {
+      setPosAlert({
+        message: `Aviso: ${pendingItem.name} tiene ${safeStock} ud(s) en inventario (llevas ${totalRequested}). El stock quedará en 0.`,
+        type: 'warning',
+      });
+    } else if (safeStock <= 5) {
+      setPosAlert({ message: `Aviso: quedan pocas unidades de ${pendingItem.name} (Stock: ${safeStock})`, type: 'warning' });
     }
     
     // Si el cajero cambia el precio a mano, deja de ser el precio único del cliente.
@@ -404,9 +606,9 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     setCart(prev => {
       const exists = prev.find(item => item.id === pendingItem.id);
       if (exists) {
-        return prev.map(item => item.id === pendingItem.id ? { ...item, quantity: item.quantity + pendingQuantity, price: pendingPrice, regularPrice, isCustomPrice } : item);
+        return prev.map(item => item.id === pendingItem.id ? { ...item, quantity: roundMoney(item.quantity + cleanQty), price: pendingPrice, regularPrice, isCustomPrice } : item);
       }
-      return [...prev, { ...pendingItem, price: pendingPrice, regularPrice, isCustomPrice, quantity: pendingQuantity, discount: 0, note: '' }];
+      return [...prev, { ...pendingItem, price: pendingPrice, regularPrice, isCustomPrice, quantity: cleanQty, discount: 0, note: '' }];
     });
     
     setPendingItem(null);
@@ -431,8 +633,72 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     setCart(cart.filter(item => item.id !== id));
   };
   const updateQuantity = (id: number, delta: number) => {
-    // Las órdenes de reparación son una sola unidad.
-    setCart(cart.map(item => item.id === id && !item.isRepair ? { ...item, quantity: Math.max(1, item.quantity + delta) } : item));
+    // Las órdenes de reparación son una sola unidad; productos por peso/medida permiten pasos decimales.
+    setCart(cart.map(item => {
+      if (item.id !== id || item.isRepair) return item;
+      const fractional = isFractionalUnit(item.unitOfMeasure);
+      const step = fractional ? delta * 0.5 : delta;
+      const minQty = fractional ? 0.25 : 1;
+      return { ...item, quantity: Math.max(minQty, roundMoney((Number(item.quantity) || 1) + step)) };
+    }));
+  };
+
+  const handlePrintQuote = async () => {
+    if (cart.length === 0) return;
+    const now = new Date();
+    const dateStr = toDayKey(now);
+    const quotePayload = {
+      date: dateStr,
+      time: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      validDays: 15,
+      validUntil: addDaysToIsoDate(dateStr, 15),
+      status: 'pending' as const,
+      items: cart,
+      subtotal,
+      tax,
+      deliveryFee: deliveryFeeVal,
+      total,
+      client: clientName.trim() || 'Público General',
+      customerId: selectedCustomerId || null,
+      clientRnc: clientRnc.trim(),
+      clientPhone: clientPhone.trim(),
+      address: clientAddress.trim(),
+      note: saleNote.trim(),
+      vehiclePlate: vehiclePlate.trim(),
+      createdBy: currentUser?.name || userData?.name || 'Caja',
+    };
+
+    try {
+      const saved = await addQuote(effectiveCompanyId, quotePayload);
+      setPosAlert({ message: `Cotización #${saved.id} guardada en Ventas > Cotizaciones.`, type: 'success' });
+    } catch {
+      /* continúa con impresión aunque falle guardado */
+    }
+
+    printQuoteTicket(
+      {
+        items: cart,
+        subtotal,
+        tax,
+        deliveryFee: deliveryFeeVal,
+        total,
+        client: clientName.trim(),
+        clientRnc: clientRnc.trim(),
+        clientPhone: clientPhone.trim(),
+        address: clientAddress.trim(),
+        note: saleNote.trim(),
+        vehiclePlate: vehiclePlate.trim(),
+        validDays: 15,
+      },
+      {
+        companyName: userData?.companyName,
+        address: userData?.address,
+        phone: userData?.phone,
+        taxId: userData?.taxId,
+        cashierName: currentUser?.name || userData?.name || 'Caja',
+        currency,
+      }
+    );
   };
 
   const applyModifier = (e: React.FormEvent) => {
@@ -454,36 +720,6 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
   };
 
   const confirmPaymentFromModal = () => {
-    if (paymentMethod === 'Crédito') {
-      if (!clientName.trim()) {
-        setPosAlert({
-          message: 'Para vender a Crédito debes indicar o seleccionar un cliente.',
-          type: 'error',
-        });
-        return;
-      }
-      const parsedDown = creditDownPayment.trim() === '' ? 0 : roundMoney(parseFloat(creditDownPayment));
-      if (!Number.isFinite(parsedDown) || parsedDown < 0) {
-        setPosAlert({ message: 'El abono inicial debe ser un número válido (0 o mayor).', type: 'error' });
-        return;
-      }
-      if (parsedDown > total + 0.01) {
-        setPosAlert({
-          message: `El abono inicial (${currency}${parsedDown.toFixed(2)}) no puede superar el total (${currency}${total.toFixed(2)}).`,
-          type: 'error',
-        });
-        return;
-      }
-      setIsPaymentModalOpen(false);
-      processPayment(parsedDown, 'Crédito', {
-        downPayment: Math.min(parsedDown, total),
-        downPaymentMethod: creditDownPaymentMethod,
-        dueDate: creditDueDate || addDaysToIsoDate(toDayKey(new Date()), creditTermDays),
-        termDays: creditTermDays,
-      });
-      return;
-    }
-
     let finalCash = parseFloat(amountReceived);
     if (paymentMethod === 'Efectivo' && (!amountReceived || isNaN(finalCash) || finalCash < total)) {
       finalCash = total;
@@ -495,7 +731,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
   const processPayment = (
     cashReceived?: number,
     method: string = 'Efectivo',
-    creditInfo?: { downPayment: number; downPaymentMethod: PaymentChannel; dueDate: string; termDays: number }
+    creditInfo?: { downPayment: number; downPaymentMethod: PaymentChannel }
   ) => {
     if (invoiceType === 'credito' && !clientRnc) {
       setPosAlert({ message: 'Para Crédito Fiscal es obligatorio ingresar el RNC / Cédula del cliente.', type: 'error' });
@@ -560,6 +796,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
         client: clientName.trim(),
         customerId: selectedCustomerId || null,
         clientRnc,
+        clientPhone: clientPhone.trim(),
         ncf: generatedNcf,
         invoiceType,
         address: clientAddress,
@@ -570,8 +807,8 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
         amountPaid: paidNow,
         balanceDue: balanceDue <= 0.01 ? 0 : balanceDue,
         creditStatus,
-        dueDate: isCreditMethod ? (creditInfo?.dueDate || addDaysToIsoDate(saleDateStr, 15)) : null,
-        creditTermDays: isCreditMethod ? (creditInfo?.termDays || 15) : null,
+        dueDate: null,
+        creditTermDays: null,
         creditPayments:
           isCreditMethod && paidNow > 0
             ? [
@@ -590,6 +827,12 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
         voucherDocument: isVoucherMode ? voucherDocument : null,
         mechanicId: selectedMechanic || null,
         priceLevel,
+        vehiclePlate: hasFeature('vehicleCompatibility') ? vehiclePlate.trim() : '',
+        saleImei: hasFeature('imeiWarranty') ? saleImei.trim() : '',
+        saleWarrantyDays: hasFeature('imeiWarranty') ? (parseInt(saleWarrantyDays, 10) || 0) : 0,
+        prescriptionRef: hasFeature('pharmacyRx') ? prescriptionRef.trim() : '',
+        deliveryDriver: hasFeature('delivery') ? deliveryDriver.trim() : '',
+        deliveryFee: hasFeature('delivery') ? deliveryFeeVal : 0,
         // Solo el comprobante elige fecha; el POS puede llevar abierto desde ayer.
         date: saleDateStr,
         time: saleTimeStr,
@@ -669,15 +912,20 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     setClientName('');
     setSelectedCustomerId('');
     setClientRnc('');
-    setInvoiceType('ticket');
+    setClientPhone('');
+    setInvoiceType(isVoucherMode ? 'consumo' : 'ticket');
     setClientAddress('');
     setSaleNote('');
     setVoucherDocument('');
     setPaymentMethod('Efectivo');
+    setIsCreditSaleMode(false);
     setCreditDownPayment('');
-    setCreditDownPaymentMethod('Efectivo');
-    setCreditTermDays(15);
-    setCreditDueDate(addDaysToIsoDate(toDayKey(new Date()), 15));
+    setVehiclePlate('');
+    setSaleImei('');
+    setSaleWarrantyDays('');
+    setPrescriptionRef('');
+    setDeliveryDriver('');
+    setDeliveryFee('');
     setIsCheckoutOpen(false);
     setTimeout(() => searchInputRef.current?.focus(), 100);
   };
@@ -699,11 +947,17 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
 
     let itemsHtml = '';
     lastSale.items.forEach((item: any) => {
+      const unitTag = item.unitOfMeasure && item.unitOfMeasure !== 'Unidad' ? ` ${item.unitOfMeasure}` : '';
+      const metaParts = [
+        item.size ? `Talla ${item.size}` : '',
+        item.color || '',
+        item.imeiSerial ? `IMEI ${item.imeiSerial}` : '',
+      ].filter(Boolean);
       const itemTotal = ((item.price * item.quantity) * (1 - (item.discount || 0)/100)).toFixed(2);
       itemsHtml += `
         <tr>
-          <td style="padding: 4px 0; font-size: 12px; vertical-align: top;">${item.quantity}</td>
-          <td style="padding: 4px 5px; font-size: 12px;">${item.name}${item.discount ? ` <br><small>(-${item.discount}%)</small>` : ''}</td>
+          <td style="padding: 4px 0; font-size: 12px; vertical-align: top; white-space: nowrap;">${item.quantity}${unitTag}</td>
+          <td style="padding: 4px 5px; font-size: 12px;">${item.name}${metaParts.length ? `<br><small>${metaParts.join(' / ')}</small>` : ''}${item.discount ? ` <br><small>(-${item.discount}%)</small>` : ''}</td>
           <td style="padding: 4px 0; text-align: right; font-size: 12px; vertical-align: top;">${currency}${itemTotal}</td>
         </tr>
       `;
@@ -757,9 +1011,15 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
         <div class="row"><span>Cajero: ${cashierName}</span></div>
         ${lastSale.ncf ? `<div class="row"><span class="bold">NCF:</span><span class="bold">${lastSale.ncf}</span></div>` : ''}
         ${lastSale.ncf ? `<div class="row"><span>Tipo:</span><span>${lastSale.invoiceType === 'credito' ? 'Crédito Fiscal' : 'Consumo'}</span></div>` : ''}
-        ${lastSale.client || lastSale.clientRnc ? '<div class="line"></div>' : ''}
+        ${lastSale.client || lastSale.clientRnc || lastSale.clientPhone ? '<div class="line"></div>' : ''}
         ${lastSale.client ? `<div class="row"><span>Cliente:</span><span>${lastSale.client}</span></div>` : ''}
         ${lastSale.clientRnc ? `<div class="row"><span>RNC/Cédula:</span><span>${lastSale.clientRnc}</span></div>` : ''}
+        ${lastSale.clientPhone ? `<div class="row"><span>Teléfono:</span><span>${lastSale.clientPhone}</span></div>` : ''}
+        ${lastSale.vehiclePlate ? `<div class="row"><span>Vehículo/Placa:</span><span>${lastSale.vehiclePlate}</span></div>` : ''}
+        ${lastSale.saleImei ? `<div class="row"><span>IMEI/Serie:</span><span>${lastSale.saleImei}</span></div>` : ''}
+        ${Number(lastSale.saleWarrantyDays) > 0 ? `<div class="row"><span>Garantía:</span><span>${lastSale.saleWarrantyDays} días</span></div>` : ''}
+        ${lastSale.prescriptionRef ? `<div class="row"><span>Receta/ARS:</span><span>${lastSale.prescriptionRef}</span></div>` : ''}
+        ${lastSale.deliveryDriver ? `<div class="row"><span>Delivery:</span><span>${lastSale.deliveryDriver}</span></div>` : ''}
         <div class="line"></div>
 
         <table>
@@ -772,6 +1032,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
         </table>
 
         <div class="line"></div>
+        ${Number(lastSale.deliveryFee) > 0 ? `<div class="row"><span>Envío / Delivery</span><span>${currency}${Number(lastSale.deliveryFee).toFixed(2)}</span></div>` : ''}
         <div class="row bold" style="font-size: 14px;">
           <span>TOTAL</span>
           <span>${currency}${lastSale.total.toFixed(2)}</span>
@@ -786,6 +1047,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
         <div class="row"><span>Abono Inicial:</span><span>${currency}${getSalePaidAmount(lastSale).toFixed(2)}</span></div>
         <div class="row bold" style="font-size: 13px;"><span>SALDO PENDIENTE:</span><span>${currency}${getSaleBalanceDue(lastSale).toFixed(2)}</span></div>
         ${lastSale.dueDate ? `<div class="row"><span>Fecha Límite:</span><span>${lastSale.dueDate}</span></div>` : ''}
+        ${lastSale.creditReference ? `<div class="row"><span>Referencia:</span><span>${lastSale.creditReference}</span></div>` : ''}
         <div class="center" style="margin-top: 18px; font-size: 11px;">
           <div>___________________________</div>
           <div>Firma del Cliente</div>
@@ -834,13 +1096,44 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     setCart([]);
   };
 
-  const openPaymentModal = () => {
-    // Respeta el método de pago elegido en el panel de Resumen.
+  const openPaymentModal = (forcedMethod?: PaymentChannel) => {
+    if (forcedMethod) {
+      setPaymentMethod(forcedMethod);
+    }
     setAmountReceived('');
-    setCreditDownPayment('');
-    setCreditDownPaymentMethod('Efectivo');
-    setCreditDueDate(addDaysToIsoDate(toDayKey(new Date()), creditTermDays));
     setIsPaymentModalOpen(true);
+  };
+
+  const handleCheckoutTrigger = () => {
+    if (cart.length === 0) return;
+    if (isCreditSaleMode) {
+      if (!clientName.trim()) {
+        setPosAlert({
+          message: 'Indica o selecciona un cliente en el formulario para registrar la venta a crédito.',
+          type: 'error',
+        });
+        clientNameInputRef.current?.focus();
+        return;
+      }
+      const parsedDown = creditDownPayment.trim() === '' ? 0 : roundMoney(parseFloat(creditDownPayment));
+      if (!Number.isFinite(parsedDown) || parsedDown < 0) {
+        setPosAlert({ message: 'El abono inicial debe ser un número válido (0 o mayor).', type: 'error' });
+        return;
+      }
+      if (parsedDown > total + 0.01) {
+        setPosAlert({
+          message: `El abono inicial (${currency}${parsedDown.toFixed(2)}) no puede superar el total (${currency}${total.toFixed(2)}).`,
+          type: 'error',
+        });
+        return;
+      }
+      processPayment(parsedDown, 'Crédito', {
+        downPayment: Math.min(parsedDown, total),
+        downPaymentMethod: paymentMethod,
+      });
+      return;
+    }
+    openPaymentModal(paymentMethod);
   };
 
   const handlePauseSale = () => {
@@ -861,166 +1154,702 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     }
   };
 
-  const fieldLabelStyle: React.CSSProperties = { display: 'block', fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '4px' };
-  const fieldInputStyle: React.CSSProperties = { width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid var(--border-medium)', background: 'var(--bg-app)', color: 'var(--text-primary)', outline: 'none', fontSize: '0.85rem' };
-  const headerBtnStyle: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: '6px', padding: '6px 12px', fontSize: '0.82rem' };
   const cartItemCount = cart.reduce((acc, item) => acc + (Number(item.quantity) || 0), 0);
   const searchIsRepairCode = repairsEnabled && isRepairBarcode(searchTerm);
 
   return (
-    <div className="pos-root" style={{ padding: '14px 18px', height: '100%', display: 'flex', flexDirection: 'column', position: 'relative', minHeight: 0 }}>
-      <style>{`
-        .pos-root .pos-layout { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 64fr) minmax(330px, 36fr); gap: 14px; }
-        .pos-root .pos-left-col { display: flex; flex-direction: column; gap: 12px; min-height: 0; min-width: 0; }
-        .pos-root .pos-right-col { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
-        .pos-root .pos-side-scroll { flex: 1; min-height: 0; overflow-y: auto; }
-        .pos-root .pos-cart-scroll { flex: 1; min-height: 0; overflow-y: auto; }
-        @media (max-width: 1199px) {
-          .pos-root { height: auto !important; }
-          .pos-root .pos-layout { grid-template-columns: minmax(0, 1fr); }
-          .pos-root .pos-cart-scroll { max-height: 50vh; min-height: 160px; }
-          .pos-root .pos-side-scroll { overflow: visible; }
-          .pos-root .pos-checkout-bar { position: sticky; bottom: 0; z-index: 40; }
-        }
-      `}</style>
-
+    <div className="pos-root">
       {/* Toast Notification Area */}
       {posAlert && (
-        <div style={{ position: 'absolute', top: '24px', left: '50%', transform: 'translateX(-50%)', zIndex: 10000 }}>
+        <div style={{ position: 'absolute', top: '16px', left: '50%', transform: 'translateX(-50%)', zIndex: 10000 }}>
           <Toast message={posAlert.message} type={posAlert.type} onClose={() => setPosAlert(null)} />
         </div>
       )}
 
-      {/* Layout principal: izquierda (búsqueda + carrito) / derecha (cliente + resumen) */}
-      <div className="pos-layout">
+      {/* Barra operativa superior unificada al ras (sin duplicar el titular de TopNav) */}
+      <div className="pos-toolbar">
+        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
+            <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-primary)' }}>Caja #1</span>
+            <span style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>Turno Matutino</span>
+          </div>
+          <span style={{ width: '1px', height: '14px', background: 'var(--border-medium)', flexShrink: 0 }} aria-hidden="true" />
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+            <span className="pos-shortcut"><kbd className="pos-kbd">F2</kbd> Buscar</span>
+            <span className="pos-shortcut"><kbd className="pos-kbd">ESC</kbd> Cancelar</span>
+            <span className="pos-shortcut"><kbd className="pos-kbd">Enter</kbd> Cobrar</span>
+            {voiceCtx?.isEnabled && (
+              <span className="pos-shortcut"><kbd className="pos-kbd">F4</kbd> Voz IA</span>
+            )}
+          </div>
+        </div>
 
-        {/* ===================== COLUMNA IZQUIERDA ===================== */}
-        <div className="pos-left-col">
+        <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+          {voiceCtx && voiceCtx.isEnabled && (
+            <button
+              type="button"
+              onClick={voiceCtx.toggleListening}
+              className="pos-tool-btn"
+              style={
+                voiceCtx.isListening
+                  ? { background: 'var(--accent-danger)', borderColor: 'var(--accent-danger)', color: '#FFFFFF' }
+                  : { borderColor: 'var(--accent-primary)', color: 'var(--pos-accent-text)' }
+              }
+              title="Hablar por micrófono para vender, consultar inventario o pedir ayuda (F4)"
+            >
+              {voiceCtx.isListening ? <MicOff size={14} /> : <Mic size={14} />}
+              {voiceCtx.isListening ? 'Escuchando...' : 'Voz IA (F4)'}
+            </button>
+          )}
 
-          {/* Cabecera compacta */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap', flexShrink: 0 }}>
-            <div style={{ minWidth: 0 }}>
-              <h1 style={{ fontSize: '1.45rem', fontWeight: 800, lineHeight: 1.2 }}>{isVoucherMode ? 'Venta con Comprobante' : 'Punto de Venta'}</h1>
-              <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Caja #1 · Turno Matutino <span style={{ opacity: 0.6 }}>(F2: Buscar, ESC: Cancelar ítem, Enter: Cobrar{voiceCtx?.isEnabled ? ', F4: Voz IA' : ''})</span></p>
-            </div>
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-              {voiceCtx && voiceCtx.isEnabled && (
-                <button
-                  onClick={voiceCtx.toggleListening}
-                  className={`btn ${voiceCtx.isListening ? 'btn-primary' : 'btn-outline'}`}
-                  style={{
-                    ...headerBtnStyle,
-                    ...(voiceCtx.isListening
-                      ? { background: 'var(--accent-danger)', borderColor: 'var(--accent-danger)', color: '#FFFFFF' }
-                      : { borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)' }),
-                  }}
-                  title="Hablar por micrófono para vender, consultar inventario o pedir ayuda (F4)"
-                >
-                  {voiceCtx.isListening ? <MicOff size={16} /> : <Mic size={16} />}
-                  {voiceCtx.isListening ? 'Escuchando...' : 'Voz IA (F4)'}
-                </button>
-              )}
-
-              {/* Navegación entre Venta Normal y Comprobante (controlado en tiempo real por Premium NCF) */}
-              {!isVoucherMode ? (
-                hasPremium('voucherNCF') && (
-                  <button className="btn btn-outline" onClick={(e) => {
-                    if (cart.length > 0) {
-                      e.preventDefault();
-                      (window as any).showPosExitWarning && (window as any).showPosExitWarning('/voucher-pos');
-                    } else {
-                      navigate('/voucher-pos');
-                    }
-                  }} style={headerBtnStyle} title="Ir a Venta con Comprobante">
-                    <FileText size={15} /> Comprobante
-                  </button>
-                )
-              ) : (
-                <button className="btn btn-outline" onClick={(e) => {
+          {!isVoucherMode ? (
+            hasPremium('voucherNCF') && (
+              <button
+                type="button"
+                className="pos-tool-btn"
+                onClick={(e) => {
                   if (cart.length > 0) {
                     e.preventDefault();
-                    (window as any).showPosExitWarning && (window as any).showPosExitWarning('/pos');
+                    (window as any).showPosExitWarning && (window as any).showPosExitWarning('/voucher-pos');
                   } else {
-                    navigate('/pos');
+                    navigate('/voucher-pos');
                   }
-                }} style={headerBtnStyle} title="Ir a Venta Normal">
-                  <ShoppingCart size={15} /> Venta Normal
-                </button>
-              )}
-
-              <button className="btn btn-outline" onClick={handleOpenDrawer} style={headerBtnStyle}>
-                <Banknote size={16} /> Abrir Caja
+                }}
+                title="Ir a Venta con Comprobante"
+              >
+                <FileText size={14} /> Comprobante
               </button>
-
-              <button className="btn btn-outline" onClick={(e) => {
+            )
+          ) : (
+            <button
+              type="button"
+              className="pos-tool-btn"
+              onClick={(e) => {
                 if (cart.length > 0) {
                   e.preventDefault();
-                  (window as any).showPosExitWarning && (window as any).showPosExitWarning('/sales-history');
+                  (window as any).showPosExitWarning && (window as any).showPosExitWarning('/pos');
                 } else {
-                  navigate('/sales-history');
+                  navigate('/pos');
                 }
-              }} style={headerBtnStyle} title="Ir al Historial">
-                <History size={16} /> Historial
-              </button>
+              }}
+              title="Ir a Venta Normal"
+            >
+              <ShoppingCart size={14} /> Venta Normal
+            </button>
+          )}
 
-              {heldCarts.length > 0 && (
-                <button className="btn btn-primary" onClick={handleResumeSale} style={{ ...headerBtnStyle, animation: 'pulse 2s infinite' }}>
-                  <PlayCircle size={16} /> Retomar ({heldCarts.length})
+          {hasFeature('quotes') && (
+            <button
+              type="button"
+              className="pos-tool-btn"
+              onClick={handlePrintQuote}
+              disabled={cart.length === 0}
+              title="Imprimir cotización / presupuesto sin descontar inventario"
+            >
+              <ClipboardList size={14} /> Cotizar
+            </button>
+          )}
+
+          <button type="button" className="pos-tool-btn" onClick={handleOpenDrawer}>
+            <Banknote size={14} /> Abrir Caja
+          </button>
+
+          <button
+            type="button"
+            className="pos-tool-btn"
+            onClick={(e) => {
+              if (cart.length > 0) {
+                e.preventDefault();
+                (window as any).showPosExitWarning && (window as any).showPosExitWarning('/sales-history');
+              } else {
+                navigate('/sales-history');
+              }
+            }}
+            title="Ir al Historial"
+          >
+            <History size={14} /> Historial
+          </button>
+
+          {heldCarts.length > 0 && (
+            <button type="button" className="pos-tool-btn pos-tool-btn-primary" onClick={handleResumeSale}>
+              <PlayCircle size={14} /> Retomar ({heldCarts.length})
+            </button>
+          )}
+
+          <button type="button" className="pos-tool-btn" onClick={handlePauseSale} disabled={cart.length === 0}>
+            <PauseCircle size={14} /> Pausar
+          </button>
+        </div>
+      </div>
+
+      {/* Área principal continua separada por una única línea vertical de 1px */}
+      <div className="pos-layout">
+
+        {/* ===================== COLUMNA IZQUIERDA (PLANA, SIN TARJETA) ===================== */}
+        <div className="pos-left-col">
+
+          {/* Formulario completo de la venta (ARRIBA de la barra de búsqueda) */}
+          <div style={{ borderBottom: '1px solid var(--border-medium)', flexShrink: 0, position: 'relative', zIndex: 85 }}>
+            {/* Cabecera del formulario */}
+            <div
+              style={{
+                padding: '7px 18px',
+                borderBottom: isFormExpanded ? '1px solid var(--border-light)' : 'none',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '10px',
+                flexWrap: 'wrap',
+                background: 'var(--pos-strip-bg)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', minWidth: 0 }}>
+                <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-primary)' }}>Datos de la venta</span>
+                {!isFormExpanded && (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '10px', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                    <span>{clientName.trim() || 'Público General'}</span>
+                    <span>{priceLevel === 'frequent' ? 'Tarifa Frecuente' : priceLevel === 'wholesale' ? 'Tarifa Mayorista' : 'Tarifa General'}</span>
+                    <strong style={{ color: isCreditSaleMode ? 'var(--pos-credit-text)' : 'var(--text-primary)' }}>
+                      {isCreditSaleMode ? 'Crédito' : 'Contado'}
+                    </strong>
+                  </div>
+                )}
+                {selectedCustomer && (
+                  <span style={{ fontSize: '0.73rem', color: 'var(--accent-success)', fontWeight: 700 }}>
+                    Cliente registrado{customPriceCount > 0 ? ` (${customPriceCount} precio único)` : ''}
+                  </span>
+                )}
+                {selectedCustomerDebt > 0 && (
+                  <span className="pos-num" style={{ fontSize: '0.73rem', color: 'var(--pos-credit-text)', fontWeight: 700 }}>
+                    Saldo pendiente: {currency}{selectedCustomerDebt.toFixed(2)}
+                  </span>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                {clientName.trim().length >= 2 && !selectedCustomerId && (
+                  <button
+                    type="button"
+                    onClick={handleQuickSaveCustomer}
+                    disabled={isSavingQuickCustomer}
+                    className="pos-tool-btn"
+                    style={{ height: '25px', padding: '0 9px', fontSize: '0.72rem', color: 'var(--pos-accent-text)', borderColor: 'var(--accent-primary)' }}
+                    title="Guardar este cliente en el directorio"
+                  >
+                    <UserPlus size={12} /> {isSavingQuickCustomer ? 'Guardando...' : 'Guardar cliente'}
+                  </button>
+                )}
+                {(clientName || clientRnc || clientPhone || clientAddress || saleNote || isCreditSaleMode || selectedMechanic) && (
+                  <button
+                    type="button"
+                    onClick={resetSaleForm}
+                    style={{ background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '0.73rem', fontWeight: 600, color: 'var(--text-secondary)', padding: '2px 6px' }}
+                    title="Limpiar datos del formulario"
+                  >
+                    Limpiar
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsFormExpanded(v => !v)}
+                  aria-expanded={isFormExpanded}
+                  style={{ background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '0.74rem', fontWeight: 600, color: 'var(--text-secondary)', display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '2px 4px' }}
+                >
+                  {isFormExpanded ? 'Contraer' : 'Expandir'}
+                  {isFormExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                 </button>
-              )}
-
-              <button className="btn btn-outline" onClick={handlePauseSale} disabled={cart.length === 0} style={headerBtnStyle}>
-                <PauseCircle size={16} /> Pausar
-              </button>
+              </div>
             </div>
+
+            {isFormExpanded && (
+              <>
+                <div style={{ padding: '10px 18px 12px', display: 'flex', flexDirection: 'column', gap: '8px', background: 'var(--pos-surface)' }}>
+                  {/* Fila 1: Cliente, RNC/Cédula, Teléfono, Nivel de Precio */}
+                  <div className="pos-form-row-1">
+                    {/* Cliente (desplegable hacia abajo sobre la barra de búsqueda) */}
+                    <div style={{ position: 'relative' }}>
+                      <label className="pos-form-label" style={{ color: isCreditSaleMode && !clientName.trim() ? 'var(--pos-credit-text)' : 'var(--text-secondary)' }}>
+                        Cliente{isCreditSaleMode ? ' *' : ''}
+                      </label>
+                      <input
+                        ref={clientNameInputRef}
+                        type="text"
+                        placeholder={isCreditSaleMode ? 'Nombre del cliente (requerido)' : 'Público General'}
+                        value={clientName}
+                        onChange={e => {
+                          setClientName(e.target.value);
+                          setSelectedCustomerId('');
+                          setShowCustomerList(true);
+                        }}
+                        onFocus={() => setShowCustomerList(true)}
+                        onBlur={() => setShowCustomerList(false)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (showCustomerList && customerSuggestions.length > 0 && !selectedCustomerId) {
+                              selectCustomer(customerSuggestions[0]);
+                            }
+                          } else if (e.key === 'Escape') {
+                            e.stopPropagation();
+                            setShowCustomerList(false);
+                          }
+                        }}
+                        className="pos-input"
+                        style={{
+                          borderColor: isCreditSaleMode && !clientName.trim() ? 'var(--pos-credit-solid)' : 'var(--border-medium)',
+                        }}
+                      />
+                      {showCustomerList && !selectedCustomerId && customerSuggestions.length > 0 && (
+                        <div style={{ position: 'absolute', top: 'calc(100% + 4px)', left: 0, width: 'max(100%, 310px)', zIndex: 120, background: 'var(--pos-surface)', border: '1px solid var(--border-medium)', borderRadius: '8px', boxShadow: 'var(--shadow-lg)', overflow: 'hidden' }}>
+                          {customerSuggestions.map(customer => {
+                            const priceCount = Object.keys(customer.customPrices || {}).length;
+                            return (
+                              <div
+                                key={customer.id}
+                                onMouseDown={e => { e.preventDefault(); selectCustomer(customer); }}
+                                onMouseEnter={e => e.currentTarget.style.background = 'var(--pos-row-hover)'}
+                                onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+                                style={{ padding: '8px 12px', cursor: 'pointer', borderBottom: '1px solid var(--border-light)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}
+                              >
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontWeight: 600, fontSize: '0.84rem', color: 'var(--text-primary)' }}>{customer.name}</div>
+                                  <div className="pos-num" style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
+                                    {[customer.documentId, customer.phone].filter(Boolean).join(' — ') || 'Sin documento'}
+                                  </div>
+                                </div>
+                                {priceCount > 0 && <CustomPriceBadge />}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* RNC / Cédula */}
+                    <div style={{ position: 'relative' }} data-ignore-pos-enter="true">
+                      <label className="pos-form-label" style={{ color: isVoucherMode && invoiceType === 'credito' && !clientRnc ? 'var(--accent-danger)' : 'var(--text-secondary)' }}>
+                        RNC / Cédula{isVoucherMode && invoiceType === 'credito' ? ' *' : ''}
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="000-0000000-0"
+                        value={clientRnc}
+                        onChange={e => {
+                          const val = e.target.value;
+                          setClientRnc(val);
+                          const clean = val.replace(/[^0-9]/g, '');
+                          const registered = clean.length >= 9
+                            ? customers.find(c => (c.documentId || '').replace(/[^0-9]/g, '') === clean)
+                            : null;
+                          if (registered) {
+                            selectCustomer(registered);
+                            return;
+                          }
+                          setSelectedCustomerId('');
+                          if (clean.length === 9 || clean.length === 11) {
+                            lookupRnc(clean);
+                          }
+                        }}
+                        className="pos-input pos-num"
+                        style={{ borderColor: invoiceType === 'credito' && !clientRnc ? 'var(--accent-danger)' : 'var(--border-medium)' }}
+                      />
+                      {isSearchingRnc && <div style={{ position: 'absolute', right: '8px', bottom: '8px', fontSize: '10px', color: 'var(--pos-accent-text)' }}>...</div>}
+                    </div>
+
+                    {/* Teléfono */}
+                    <div data-ignore-pos-enter="true">
+                      <label className="pos-form-label">
+                        <Phone size={11} /> Teléfono
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="809-000-0000"
+                        value={clientPhone}
+                        onChange={e => setClientPhone(e.target.value)}
+                        className="pos-input pos-num"
+                      />
+                    </div>
+
+                    {/* Nivel de Precio */}
+                    <div>
+                      <label className="pos-form-label">Nivel de Precio</label>
+                      <div className="pos-segment" style={{ gridTemplateColumns: '0.88fr 1.08fr 1.04fr' }}>
+                        {[
+                          { id: 'normal', label: 'General' },
+                          { id: 'frequent', label: 'Frecuente' },
+                          { id: 'wholesale', label: 'Mayorista' }
+                        ].map((level) => (
+                          <button
+                            key={level.id}
+                            type="button"
+                            onClick={() => setPriceLevel(level.id as any)}
+                            className={`pos-segment-btn${priceLevel === level.id ? ' is-active' : ''}`}
+                          >
+                            {level.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Fila 2: Condición (Contado | Crédito), Dirección y Nota */}
+                  <div className="pos-form-row-2" data-ignore-pos-enter="true">
+                    <div>
+                      <label className="pos-form-label">Condición de venta</label>
+                      <div
+                        className="pos-segment"
+                        style={{
+                          gridTemplateColumns: '1fr 1fr',
+                          borderColor: isCreditSaleMode ? 'var(--pos-credit-border)' : 'var(--border-medium)',
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setIsCreditSaleMode(false)}
+                          className={`pos-segment-btn${!isCreditSaleMode ? ' is-active' : ''}`}
+                        >
+                          Contado
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsCreditSaleMode(true);
+                            if (!clientName.trim()) {
+                              setTimeout(() => clientNameInputRef.current?.focus(), 0);
+                            }
+                          }}
+                          className={`pos-segment-btn${isCreditSaleMode ? ' is-active-credit' : ''}`}
+                        >
+                          Crédito
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="pos-form-label">
+                        <MapPin size={11} /> Dirección
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Dirección o sector (opcional)"
+                        value={clientAddress}
+                        onChange={e => setClientAddress(e.target.value)}
+                        className="pos-input"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="pos-form-label">
+                        <StickyNote size={11} /> Nota / Observación
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Observación de la venta..."
+                        value={saleNote}
+                        onChange={e => setSaleNote(e.target.value)}
+                        className="pos-input"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Fila adaptativa específica del rubro (solo si el negocio la usa) */}
+                  {(hasFeature('vehicleCompatibility') ||
+                    hasFeature('imeiWarranty') ||
+                    hasFeature('pharmacyRx') ||
+                    hasFeature('delivery')) && (
+                    <div
+                      data-ignore-pos-enter="true"
+                      style={{
+                        paddingTop: '8px',
+                        borderTop: '1px solid var(--border-light)',
+                        display: 'grid',
+                        gridTemplateColumns: hasFeature('imeiWarranty') || hasFeature('delivery')
+                          ? 'minmax(160px, 1.3fr) minmax(120px, 0.7fr)'
+                          : 'minmax(0, 1fr)',
+                        gap: '8px',
+                        alignItems: 'end',
+                      }}
+                    >
+                      {hasFeature('vehicleCompatibility') && (
+                        <div>
+                          <label className="pos-form-label">
+                            <Car size={11} /> Vehículo / Placa (opcional)
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Ej. Toyota Corolla 2019 — Placa A849201"
+                            value={vehiclePlate}
+                            onChange={e => setVehiclePlate(e.target.value)}
+                            className="pos-input"
+                          />
+                        </div>
+                      )}
+
+                      {hasFeature('imeiWarranty') && (
+                        <>
+                          <div>
+                            <label className="pos-form-label">
+                              <ShieldCheck size={11} /> IMEI / Serie del equipo
+                            </label>
+                            <input
+                              type="text"
+                              placeholder="15 dígitos o número de serie"
+                              value={saleImei}
+                              onChange={e => setSaleImei(e.target.value)}
+                              className="pos-input pos-num"
+                            />
+                          </div>
+                          <div>
+                            <label className="pos-form-label">Garantía (días)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              placeholder="Ej. 30, 90"
+                              value={saleWarrantyDays}
+                              onChange={e => setSaleWarrantyDays(e.target.value)}
+                              className="pos-input pos-num"
+                            />
+                          </div>
+                        </>
+                      )}
+
+                      {hasFeature('pharmacyRx') && (
+                        <div>
+                          <label className="pos-form-label">
+                            <FileText size={11} /> Receta / Médico / ARS (opcional)
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Número de receta, médico o seguro ARS"
+                            value={prescriptionRef}
+                            onChange={e => setPrescriptionRef(e.target.value)}
+                            className="pos-input"
+                          />
+                        </div>
+                      )}
+
+                      {hasFeature('delivery') && (
+                        <>
+                          <div>
+                            <label className="pos-form-label">
+                              <Truck size={11} /> Delivery / Mensajero (opcional)
+                            </label>
+                            <input
+                              type="text"
+                              placeholder="Nombre del mensajero o zona de entrega"
+                              value={deliveryDriver}
+                              onChange={e => setDeliveryDriver(e.target.value)}
+                              className="pos-input"
+                            />
+                          </div>
+                          <div>
+                            <label className="pos-form-label">Envío / Flete ({currency})</label>
+                            <input
+                              type="text"
+                              placeholder="0.00"
+                              value={deliveryFee}
+                              onChange={e => {
+                                const val = e.target.value.replace(/[^0-9.,]/g, '').replace(',', '.');
+                                setDeliveryFee(val);
+                              }}
+                              className="pos-input pos-num"
+                            />
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Fila de comprobante fiscal (en modo Comprobante) */}
+                  {isVoucherMode && (
+                    <div
+                      data-ignore-pos-enter="true"
+                      style={{
+                        paddingTop: '8px',
+                        borderTop: '1px solid var(--border-light)',
+                        display: 'grid',
+                        gridTemplateColumns: 'minmax(150px, 1.1fr) minmax(130px, 0.9fr) minmax(125px, 0.85fr) minmax(150px, 1.15fr)',
+                        gap: '8px',
+                        alignItems: 'end',
+                      }}
+                    >
+                      <div>
+                        <label className="pos-form-label">Tipo de Comprobante</label>
+                        <RadixSelect
+                          value={invoiceType}
+                          onValueChange={(v) => setInvoiceType(v as any)}
+                          ariaLabel="Tipo de Comprobante"
+                          options={[
+                            { value: 'consumo', label: 'Consumo (B02)' },
+                            { value: 'credito', label: 'Crédito Fiscal (B01)' },
+                            { value: 'ticket', label: 'Ticket Normal' },
+                          ]}
+                        />
+                      </div>
+                      <div>
+                        <label className="pos-form-label">Secuencia NCF</label>
+                        <div
+                          className="pos-input pos-num"
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            fontWeight: 700,
+                            color: nextNcfPreview ? 'var(--pos-accent-text)' : 'var(--text-muted)',
+                            background: 'var(--pos-strip-bg)',
+                          }}
+                        >
+                          {nextNcfPreview || 'Sin NCF'}
+                        </div>
+                      </div>
+                      <div>
+                        <label className="pos-form-label">
+                          <Calendar size={11} /> Fecha
+                        </label>
+                        <input type="date" value={saleDate} onChange={e => setSaleDate(e.target.value)} className="pos-input pos-num" />
+                      </div>
+                      <div>
+                        <label className="pos-form-label">
+                          <FileText size={11} /> Documento / Orden #
+                        </label>
+                        <input type="text" placeholder="Ej. Orden de compra #" value={voucherDocument} onChange={e => setVoucherDocument(e.target.value)} className="pos-input" />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Franja de Crédito al ras (solo Abono inicial + Saldo a crédito) */}
+                {isCreditSaleMode && (
+                  <div
+                    data-ignore-pos-enter="true"
+                    style={{
+                      padding: '9px 18px 11px',
+                      borderTop: '1px solid var(--pos-credit-border)',
+                      background: 'var(--pos-credit-bg)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '16px',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      <label className="pos-form-label" style={{ marginBottom: 0, whiteSpace: 'nowrap' }}>
+                        Abono inicial ({currency})
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="0.00"
+                        value={creditDownPayment}
+                        onChange={e => {
+                          const val = e.target.value.replace(/[^0-9.,]/g, '').replace(',', '.');
+                          setCreditDownPayment(val);
+                        }}
+                        className="pos-input pos-num"
+                        style={{ width: '140px', fontWeight: 700 }}
+                      />
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', marginLeft: 'auto' }}>
+                      <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Saldo a crédito</span>
+                      <span className="pos-num" style={{ fontSize: '1.12rem', fontWeight: 800, color: 'var(--pos-credit-text)', lineHeight: 1.2 }}>
+                        {currency}{creditBalancePreview.toFixed(2)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Mecánico en línea */}
+                {hasFeature('mechanics') && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', padding: '7px 18px', borderTop: '1px solid var(--border-light)', background: 'var(--pos-surface)' }}>
+                    <span style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--text-secondary)', marginRight: '2px' }}>Mecánico:</span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedMechanic('')}
+                      className="pos-tool-btn"
+                      style={{
+                        height: '25px',
+                        padding: '0 9px',
+                        fontSize: '0.73rem',
+                        borderColor: selectedMechanic === '' ? 'var(--accent-primary)' : 'var(--border-medium)',
+                        background: selectedMechanic === '' ? 'var(--accent-primary-light)' : 'transparent',
+                        color: selectedMechanic === '' ? 'var(--pos-accent-text)' : 'var(--text-secondary)',
+                      }}
+                    >
+                      <X size={11} /> Ninguno
+                    </button>
+                    {mechanics.map(m => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setSelectedMechanic(m.id)}
+                        className="pos-tool-btn"
+                        style={{
+                          height: '25px',
+                          padding: '0 9px',
+                          fontSize: '0.73rem',
+                          borderColor: selectedMechanic === m.id ? 'var(--accent-primary)' : 'var(--border-medium)',
+                          background: selectedMechanic === m.id ? 'var(--accent-primary-light)' : 'transparent',
+                          color: selectedMechanic === m.id ? 'var(--pos-accent-text)' : 'var(--text-primary)',
+                        }}
+                      >
+                        <Wrench size={11} /> {m.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
           </div>
 
-          {/* Entrada de Productos: búsqueda + cantidad + precio + total + agregar en una fila */}
-          <div className="card" style={{ padding: '12px 14px', flexShrink: 0, position: 'relative', zIndex: 50 }}>
-            <div style={{ display: 'flex', gap: '10px', alignItems: 'flex-end', flexWrap: 'wrap' }}>
-              <div style={{ position: 'relative', flex: '1 1 220px', minWidth: '200px' }}>
-                <Search size={18} style={{ position: 'absolute', left: '14px', top: '50%', transform: 'translateY(-50%)', color: 'var(--accent-primary)' }} />
+          {/* Barra de búsqueda compacta + entrada rápida (unida directamente arriba de la tabla de productos) */}
+          <div style={{ padding: '10px 18px', borderBottom: '1px solid var(--border-medium)', flexShrink: 0, position: 'relative', zIndex: 70, background: 'var(--pos-surface)' }}>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+              <div style={{ position: 'relative', flex: '1 1 240px', minWidth: '200px' }}>
+                <Search size={15} style={{ position: 'absolute', left: '11px', top: '50%', transform: 'translateY(-50%)', color: 'var(--pos-accent-text)' }} />
                 <input
                   ref={searchInputRef}
                   data-guide="pos-search"
                   autoFocus
                   type="text"
-                  placeholder={repairsEnabled ? 'Escanea o busca producto / orden de reparación (RP-...)' : 'Escanea o busca el código / nombre del producto...'}
+                  placeholder={repairsEnabled ? 'Código, producto o reparación (RP-...)...' : 'Buscar por código o nombre del producto...'}
                   value={searchTerm}
                   onChange={(e) => {
                     setSearchTerm(e.target.value);
                     if (pendingItem) setPendingItem(null);
                   }}
+                  className="pos-input"
                   style={{
-                    width: '100%', padding: '10px 38px 10px 42px', borderRadius: '8px',
-                    border: '2px solid var(--accent-primary)', background: 'var(--bg-app)',
-                    fontSize: '0.95rem', color: 'var(--text-primary)', outline: 'none'
+                    height: '36px',
+                    padding: (searchTerm.trim() !== '' || pendingItem) ? '0 64px 0 34px' : '0 12px 0 34px',
+                    border: '1.5px solid var(--accent-primary)',
+                    fontSize: '0.86rem',
                   }}
                 />
                 {(searchTerm.trim() !== '' || pendingItem) && (
                   <button
                     type="button"
                     onClick={cancelPendingSelection}
-                    title="Limpiar y buscar otro artículo (ESC)"
+                    title="Limpiar (ESC)"
                     style={{
                       position: 'absolute',
-                      right: '8px',
+                      right: '6px',
                       top: '50%',
                       transform: 'translateY(-50%)',
-                      background: 'var(--bg-card)',
+                      background: 'var(--pos-strip-bg)',
                       border: '1px solid var(--border-medium)',
-                      borderRadius: '6px',
-                      padding: '3px 6px',
+                      borderRadius: '4px',
+                      padding: '2px 6px',
                       cursor: 'pointer',
                       color: 'var(--text-secondary)',
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: '3px',
-                      fontSize: '0.7rem',
+                      fontSize: '0.68rem',
                       fontWeight: 700,
                     }}
                   >
-                    <X size={13} /> ESC
+                    <X size={11} /> ESC
                   </button>
                 )}
 
@@ -1028,9 +1857,9 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
                 {(searchTerm.trim() !== '' && !pendingItem) && (
                   <div style={{
                     position: 'absolute', top: 'calc(100% + 4px)', left: 0, width: 'max(100%, 420px)', maxWidth: '80vw',
-                    background: 'var(--bg-card)', border: '1px solid var(--border-medium)',
-                    borderRadius: '8px', boxShadow: 'var(--shadow-md)',
-                    maxHeight: '300px', overflowY: 'auto', zIndex: 100
+                    background: 'var(--pos-surface)', border: '1px solid var(--border-medium)',
+                    borderRadius: '8px', boxShadow: 'var(--shadow-lg)',
+                    maxHeight: '290px', overflowY: 'auto', zIndex: 100
                   }}>
                     {searchIsRepairCode ? (() => {
                       const matchedRepair = findRepairByCode(effectiveCompanyId, searchTerm);
@@ -1042,748 +1871,518 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
                             setSearchTerm('');
                             setPendingItem(null);
                           }}
-                          style={{ padding: '12px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', cursor: 'pointer', background: 'var(--bg-card)' }}
-                          onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-app)'}
-                          onMouseLeave={e => e.currentTarget.style.background = 'var(--bg-card)'}
+                          style={{ padding: '10px 14px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', cursor: 'pointer', background: 'var(--pos-surface)' }}
+                          onMouseEnter={e => e.currentTarget.style.background = 'var(--pos-row-hover)'}
+                          onMouseLeave={e => e.currentTarget.style.background = 'var(--pos-surface)'}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-                            <Wrench size={16} color="var(--accent-primary)" />
+                            <Wrench size={15} color="var(--pos-accent-text)" />
                             {matchedRepair ? (
                               <div style={{ minWidth: 0 }}>
-                                <div style={{ fontWeight: 700, fontSize: '0.88rem', color: 'var(--text-primary)' }}>
-                                  #{String(matchedRepair.orderNumber).padStart(4, '0')} · {matchedRepair.brand} {matchedRepair.model}
+                                <div style={{ fontWeight: 700, fontSize: '0.86rem', color: 'var(--text-primary)' }}>
+                                  #{String(matchedRepair.orderNumber).padStart(4, '0')} — {matchedRepair.brand} {matchedRepair.model}
                                 </div>
-                                <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                                  {matchedRepair.customerName} · Clic o <b style={{ color: 'var(--text-primary)' }}>Enter</b> para cobrar
+                                <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                                  {matchedRepair.customerName} (clic o <b style={{ color: 'var(--text-primary)' }}>Enter</b> para cobrar)
                                 </div>
                               </div>
                             ) : (
-                              <span style={{ color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
-                                Orden de reparación detectada — presiona <b style={{ color: 'var(--text-primary)' }}>Enter</b> para buscar y cobrar
+                              <span style={{ color: 'var(--text-secondary)', fontSize: '0.84rem' }}>
+                                Orden de reparación detectada — presiona <b style={{ color: 'var(--text-primary)' }}>Enter</b>
                               </span>
                             )}
                           </div>
                           {matchedRepair && (
-                            <div style={{ fontWeight: 800, color: matchedRepair.paid ? 'var(--accent-success)' : 'var(--accent-primary)', whiteSpace: 'nowrap' }}>
+                            <div className="pos-num" style={{ fontWeight: 800, color: matchedRepair.paid ? 'var(--accent-success)' : 'var(--pos-accent-text)', whiteSpace: 'nowrap' }}>
                               {matchedRepair.paid ? 'Pagada' : `${currency}${bal.toFixed(2)}`}
                             </div>
                           )}
                         </div>
                       );
                     })() : filteredProducts.length === 0 ? (
-                      <div style={{ padding: '16px', textAlign: 'center', color: 'var(--text-muted)' }}>No se encontraron productos</div>
+                      <div style={{ padding: '14px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.84rem' }}>No se encontraron productos</div>
                     ) : (
-                      filteredProducts.map(product => (
+                      filteredProducts.map(product => {
+                        const extraInfo = [
+                          product.vehicleCompatibility || '',
+                          product.size ? `Talla ${product.size}` : '',
+                          product.color || '',
+                          product.imeiSerial ? `IMEI ${product.imeiSerial}` : '',
+                          product.expirationDate ? `Vence ${String(product.expirationDate).slice(0, 10)}` : '',
+                        ].filter(Boolean);
+                        const unitTag = product.unitOfMeasure && product.unitOfMeasure !== 'Unidad' ? ` ${product.unitOfMeasure}` : '';
+                        return (
                         <div
                           key={product.id}
                           onClick={() => selectProductForEntry(product)}
-                          style={{ padding: '10px 14px', borderBottom: '1px solid var(--border-light)', display: 'flex', justifyContent: 'space-between', cursor: 'pointer', background: 'var(--bg-card)' }}
-                          onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-app)'}
-                          onMouseLeave={e => e.currentTarget.style.background = 'var(--bg-card)'}
+                          style={{ padding: '9px 14px', borderBottom: '1px solid var(--border-light)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', background: 'var(--pos-surface)' }}
+                          onMouseEnter={e => e.currentTarget.style.background = 'var(--pos-row-hover)'}
+                          onMouseLeave={e => e.currentTarget.style.background = 'var(--pos-surface)'}
                         >
                           <div style={{ minWidth: 0 }}>
-                            <div style={{ fontWeight: 700 }}>{product.name}</div>
-                            <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>{getLocationLabel(product)} | Stock: {product.stock || 0}</div>
+                            <div style={{ fontWeight: 700, fontSize: '0.86rem', color: 'var(--text-primary)' }}>{product.name}</div>
+                            <div className="pos-num" style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                              {getLocationLabel(product)} — Stock: <strong style={{ color: (product.stock || 0) <= 5 ? 'var(--accent-warning)' : 'var(--text-secondary)' }}>{product.stock || 0}{unitTag}</strong>
+                              {extraInfo.length > 0 && ` — ${extraInfo.join(' / ')}`}
+                            </div>
                           </div>
                           <div style={{ textAlign: 'right', flexShrink: 0, marginLeft: '12px' }}>
-                            <div style={{ fontWeight: 800, color: 'var(--accent-primary)' }}>
+                            <div className="pos-num" style={{ fontWeight: 800, color: 'var(--pos-accent-text)', fontSize: '0.88rem' }}>
                               {currency}{getPrice(product, priceLevel).toFixed(2)}
                             </div>
                             {getCustomPrice(product) !== null && <CustomPriceBadge />}
                           </div>
                         </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 )}
               </div>
 
-              {/* Campos de entrada rápida (activos al seleccionar un producto) */}
-              <div style={{ display: 'flex', gap: '10px', alignItems: 'flex-end', opacity: pendingItem ? 1 : 0.45, pointerEvents: pendingItem ? 'auto' : 'none', transition: 'opacity 0.2s' }}>
-                <div style={{ width: '72px' }}>
-                  <label style={fieldLabelStyle}>Cantidad</label>
+              {/* Campos de entrada rápida compactos */}
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', opacity: pendingItem ? 1 : 0.68, pointerEvents: pendingItem ? 'auto' : 'none', transition: 'opacity 150ms ease' }}>
+                <div style={{ display: 'flex', alignItems: 'center', height: '36px', border: '1px solid var(--border-medium)', borderRadius: '6px', background: 'var(--pos-input-bg)', overflow: 'hidden' }}>
+                  <span style={{ padding: '0 7px', fontSize: '0.7rem', fontWeight: 600, color: 'var(--text-muted)', borderRight: '1px solid var(--border-light)' }}>
+                    {pendingItem?.unitOfMeasure && pendingItem.unitOfMeasure !== 'Unidad' ? pendingItem.unitOfMeasure : 'Cant'}
+                  </span>
                   <input
                     type="number"
-                    min="1"
+                    min={isFractionalUnit(pendingItem?.unitOfMeasure) || hasFeature('fractionalUnits') ? '0.01' : '1'}
+                    step={isFractionalUnit(pendingItem?.unitOfMeasure) || hasFeature('fractionalUnits') ? '0.25' : '1'}
+                    title="Cantidad"
+                    aria-label="Cantidad"
                     value={pendingQuantity}
-                    onChange={e => setPendingQuantity(parseInt(e.target.value) || 1)}
-                    style={{ ...fieldInputStyle, padding: '9px 6px', textAlign: 'center', fontWeight: 700 }}
+                    onChange={e => {
+                      const allowDec = isFractionalUnit(pendingItem?.unitOfMeasure) || hasFeature('fractionalUnits');
+                      const parsed = allowDec ? parseFloat(e.target.value) : parseInt(e.target.value, 10);
+                      setPendingQuantity(Number.isFinite(parsed) && parsed > 0 ? parsed : 1);
+                    }}
+                    className="pos-num"
+                    style={{ width: '54px', height: '100%', padding: '0 6px', border: 'none', background: 'transparent', color: 'var(--text-primary)', textAlign: 'center', fontWeight: 700, fontSize: '0.84rem', outline: 'none' }}
                   />
                 </div>
 
-                <div style={{ width: '108px' }}>
-                  {(() => {
-                    const hasCustomPrice = pendingItem !== null && getCustomPrice(pendingItem) === pendingPrice;
-                    return (
-                      <>
-                        <label style={{ ...fieldLabelStyle, color: hasCustomPrice ? 'var(--accent-success)' : 'var(--text-secondary)' }}>{hasCustomPrice ? 'Precio Único' : 'Precio Unit.'}</label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          value={pendingPrice}
-                          onChange={e => setPendingPrice(parseFloat(e.target.value) || 0)}
-                          style={{ ...fieldInputStyle, padding: '9px 8px', border: `1px solid ${hasCustomPrice ? 'var(--accent-success)' : 'var(--border-medium)'}`, textAlign: 'right', fontWeight: 700 }}
-                        />
-                      </>
-                    );
-                  })()}
-                </div>
+                {(() => {
+                  const hasCustomPrice = pendingItem !== null && getCustomPrice(pendingItem) === pendingPrice;
+                  return (
+                    <div style={{ display: 'flex', alignItems: 'center', height: '36px', border: `1px solid ${hasCustomPrice ? 'var(--accent-success)' : 'var(--border-medium)'}`, borderRadius: '6px', background: 'var(--pos-input-bg)', overflow: 'hidden' }}>
+                      <span style={{ padding: '0 7px', fontSize: '0.74rem', fontWeight: 700, color: 'var(--text-muted)', borderRight: '1px solid var(--border-light)' }}>{currency}</span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        title={hasCustomPrice ? 'Precio Único del cliente' : 'Precio Unitario'}
+                        aria-label="Precio unitario"
+                        value={pendingPrice}
+                        onChange={e => setPendingPrice(parseFloat(e.target.value) || 0)}
+                        className="pos-num"
+                        style={{ width: '76px', height: '100%', padding: '0 8px', border: 'none', background: 'transparent', color: 'var(--text-primary)', textAlign: 'right', fontWeight: 700, fontSize: '0.84rem', outline: 'none' }}
+                      />
+                    </div>
+                  );
+                })()}
 
-                <div style={{ width: '100px', textAlign: 'right' }} title="ITBIS de referencia y total de la línea">
-                  <div style={{ fontSize: '0.7rem', fontWeight: 600, color: 'var(--text-secondary)' }}>ITBIS {currency}{(pendingPrice * pendingQuantity * taxRateVal).toFixed(2)}</div>
-                  <div style={{ fontSize: '1.05rem', fontWeight: 800, color: 'var(--accent-primary)', padding: '6px 0 4px', whiteSpace: 'nowrap' }}>
+                <div style={{ minWidth: '82px', textAlign: 'right' }} title={`ITBIS: ${currency}${(pendingPrice * pendingQuantity * taxRateVal).toFixed(2)}`}>
+                  <div className="pos-num" style={{ fontSize: '0.96rem', fontWeight: 800, color: 'var(--pos-accent-text)', whiteSpace: 'nowrap' }}>
                     {currency}{(pendingPrice * pendingQuantity).toFixed(2)}
                   </div>
                 </div>
 
                 <button
+                  type="button"
                   onClick={addPendingToCart}
                   className="btn btn-primary"
-                  style={{ height: '40px', padding: '0 18px', display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 700 }}
+                  style={{ height: '36px', padding: '0 14px', fontSize: '0.83rem', fontWeight: 700, borderRadius: '6px' }}
                 >
-                  <Plus size={17} /> Agregar
+                  <Plus size={15} /> Agregar
                 </button>
               </div>
             </div>
           </div>
 
-          {/* Tabla del Carrito (ocupa el alto restante, con scroll propio) */}
-          <div className="card" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: 0 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 14px', borderBottom: '1px solid var(--border-light)', flexShrink: 0 }}>
-              <h3 style={{ fontSize: '1rem', fontWeight: 700, margin: 0, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                Productos en la venta
+          {/* Productos en la venta (flex: 1, tabla limpia con scroll interno) */}
+          <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '7px 18px', borderBottom: '1px solid var(--border-light)', flexShrink: 0, background: 'var(--pos-strip-bg)' }}>
+              <div style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <span>Productos en la venta</span>
                 {cart.length > 0 && (
-                  <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '2px 8px', borderRadius: '10px', background: 'var(--bg-app)', border: '1px solid var(--border-light)', color: 'var(--text-secondary)' }}>
+                  <span className="pos-num" style={{ fontSize: '0.73rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
                     {cartItemCount} {cartItemCount === 1 ? 'artículo' : 'artículos'}
                   </span>
                 )}
-              </h3>
+              </div>
               {cart.length > 0 && (
-                <button onClick={clearCart} className="btn btn-outline" style={{ padding: '4px 10px', fontSize: '0.78rem', color: 'var(--accent-danger)', borderColor: 'var(--accent-danger)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <Trash2 size={13} /> Vaciar
+                <button
+                  type="button"
+                  onClick={clearCart}
+                  className="pos-tool-btn"
+                  style={{ height: '25px', padding: '0 9px', fontSize: '0.73rem', color: 'var(--accent-danger)', borderColor: 'var(--accent-danger)' }}
+                >
+                  <Trash2 size={12} /> Vaciar
                 </button>
               )}
             </div>
 
             <div className="pos-cart-scroll">
-              <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
-                <thead style={{ background: 'var(--bg-card)', position: 'sticky', top: 0, zIndex: 10 }}>
+              <table className="pos-table">
+                <thead>
                   <tr>
-                    <th style={{ padding: '7px 10px', borderBottom: '1px solid var(--border-medium)', fontSize: '0.75rem', color: 'var(--text-secondary)', width: '36px' }}>#</th>
-                    <th style={{ padding: '7px 10px', borderBottom: '1px solid var(--border-medium)', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>Producto</th>
-                    <th style={{ padding: '7px 10px', borderBottom: '1px solid var(--border-medium)', fontSize: '0.75rem', color: 'var(--text-secondary)', textAlign: 'center' }}>Cantidad</th>
-                    <th style={{ padding: '7px 10px', borderBottom: '1px solid var(--border-medium)', fontSize: '0.75rem', color: 'var(--text-secondary)', textAlign: 'right' }}>Precio Unit.</th>
-                    <th style={{ padding: '7px 10px', borderBottom: '1px solid var(--border-medium)', fontSize: '0.75rem', color: 'var(--text-secondary)', textAlign: 'right' }}>Total</th>
-                    <th style={{ padding: '7px 10px', borderBottom: '1px solid var(--border-medium)', fontSize: '0.75rem', color: 'var(--text-secondary)', textAlign: 'center', width: '48px' }}></th>
+                    <th style={{ width: '40px', paddingLeft: '18px' }}>#</th>
+                    <th>Producto</th>
+                    <th style={{ textAlign: 'center', width: '118px' }}>Cantidad</th>
+                    <th style={{ textAlign: 'right', width: '116px' }}>Precio Unit.</th>
+                    <th style={{ textAlign: 'right', width: '120px' }}>Total</th>
+                    <th style={{ textAlign: 'center', width: '48px', paddingRight: '14px' }}></th>
                   </tr>
                 </thead>
-                <tbody>
-                  {cart.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} style={{ padding: '32px 24px', textAlign: 'center', color: 'var(--text-muted)' }}>
-                        <ShoppingCart size={28} style={{ opacity: 0.25, marginBottom: '8px' }} />
-                        <p style={{ margin: 0, fontSize: '0.9rem' }}>No hay productos en la venta. Escanea o busca un producto (F2).</p>
-                      </td>
-                    </tr>
-                  ) : (
-                    cart.map((item, index) => {
-                      const itemTotal = item.price * item.quantity;
+                {cart.length > 0 && (
+                  <tbody>
+                    {cart.map((item, index) => {
+                      const itemTotal = (item.price * item.quantity) * (1 - (item.discount || 0) / 100);
                       return (
-                        <tr key={item.id} style={{ borderBottom: '1px solid var(--border-light)', background: index % 2 === 0 ? 'transparent' : 'var(--bg-app)' }}>
-                          <td style={{ padding: '6px 10px', fontWeight: 600, color: 'var(--text-secondary)', fontSize: '0.8rem' }}>{index + 1}</td>
-                          <td style={{ padding: '6px 10px', fontSize: '0.85rem' }}>
-                            <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                              {item.isRepair && <Wrench size={13} color="var(--accent-primary)" />}
-                              {item.name}
+                        <tr key={item.id}>
+                          <td className="pos-num" style={{ padding: '8px 12px 8px 18px', fontWeight: 600, color: 'var(--text-muted)', fontSize: '0.78rem' }}>{index + 1}</td>
+                          <td style={{ padding: '8px 12px', fontSize: '0.84rem' }}>
+                            <div style={{ fontWeight: 600, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              {item.isRepair && <Wrench size={13} color="var(--pos-accent-text)" />}
+                              <span>{item.name}</span>
                               {item.isCustomPrice && <CustomPriceBadge />}
+                              {item.discount > 0 && (
+                                <span className="pos-num" style={{ fontSize: '0.7rem', fontWeight: 700, color: 'var(--accent-success)' }}>
+                                  (-{item.discount}%)
+                                </span>
+                              )}
                             </div>
-                            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{item.isRepair ? `Servicio técnico · ${item.code || ''}` : getLocationLabel(item)}</div>
-                          </td>
-                          <td style={{ padding: '6px 10px', textAlign: 'center' }}>
-                            <div style={{ display: 'inline-flex', alignItems: 'center', background: 'var(--bg-app)', border: '1px solid var(--border-medium)', borderRadius: '6px', opacity: item.isRepair ? 0.6 : 1 }}>
-                              <button onClick={() => updateQuantity(item.id, -1)} disabled={!!item.isRepair} style={{ background: 'transparent', border: 'none', padding: '3px 7px', cursor: item.isRepair ? 'default' : 'pointer', color: 'var(--text-primary)' }}><Minus size={11} /></button>
-                              <span style={{ fontWeight: 700, minWidth: '24px', textAlign: 'center', fontSize: '0.85rem' }}>{item.quantity}</span>
-                              <button onClick={() => updateQuantity(item.id, 1)} disabled={!!item.isRepair} style={{ background: 'transparent', border: 'none', padding: '3px 7px', cursor: item.isRepair ? 'default' : 'pointer', color: 'var(--text-primary)' }}><Plus size={11} /></button>
+                            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '1px' }}>
+                              {item.isRepair ? `Servicio técnico ${item.code ? `(${item.code})` : ''}` : getLocationLabel(item)}
+                              {item.note ? ` — ${item.note}` : ''}
                             </div>
                           </td>
-                          <td style={{ padding: '6px 10px', textAlign: 'right', fontSize: '0.85rem' }}>
+                          <td style={{ padding: '8px 12px', textAlign: 'center' }}>
+                            <div className="pos-qty-stepper" style={{ opacity: item.isRepair ? 0.6 : 1 }}>
+                              <button type="button" onClick={() => updateQuantity(item.id, -1)} disabled={!!item.isRepair} aria-label="Reducir cantidad"><Minus size={11} /></button>
+                              <span style={{ padding: '0 4px' }}>
+                                {item.quantity}{item.unitOfMeasure && item.unitOfMeasure !== 'Unidad' ? ` ${item.unitOfMeasure}` : ''}
+                              </span>
+                              <button type="button" onClick={() => updateQuantity(item.id, 1)} disabled={!!item.isRepair} aria-label="Aumentar cantidad"><Plus size={11} /></button>
+                            </div>
+                          </td>
+                          <td className="pos-num" style={{ padding: '8px 12px', textAlign: 'right', fontSize: '0.84rem', color: 'var(--text-primary)' }}>
                             {currency}{item.price.toFixed(2)}
                             {item.isCustomPrice && item.regularPrice !== item.price && (
-                              <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', textDecoration: 'line-through' }}>{currency}{item.regularPrice.toFixed(2)}</div>
+                              <div className="pos-num" style={{ fontSize: '0.7rem', color: 'var(--text-muted)', textDecoration: 'line-through' }}>{currency}{item.regularPrice.toFixed(2)}</div>
                             )}
                           </td>
-                          <td style={{ padding: '6px 10px', textAlign: 'right', fontWeight: 700, color: 'var(--accent-primary)', fontSize: '0.9rem' }}>{currency}{itemTotal.toFixed(2)}</td>
-                          <td style={{ padding: '6px 10px', textAlign: 'center' }}>
-                            <button onClick={() => handleRemove(item.id)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--accent-danger)' }} title="Eliminar"><Trash2 size={15} /></button>
+                          <td className="pos-num" style={{ padding: '8px 12px', textAlign: 'right', fontWeight: 700, color: 'var(--pos-accent-text)', fontSize: '0.88rem' }}>{currency}{itemTotal.toFixed(2)}</td>
+                          <td style={{ padding: '8px 14px 8px 8px', textAlign: 'center' }}>
+                            <button
+                              type="button"
+                              onClick={() => handleRemove(item.id)}
+                              style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--accent-danger)', padding: '4px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: '4px' }}
+                              title="Eliminar"
+                              aria-label={`Eliminar ${item.name}`}
+                            >
+                              <Trash2 size={14} />
+                            </button>
                           </td>
                         </tr>
                       );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-
-        {/* ===================== COLUMNA DERECHA ===================== */}
-        <div className="pos-right-col">
-          <div className="card" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: 0, overflow: 'visible' }}>
-
-            {/* Parte superior desplazable: cliente, nivel de precio, mecánico, más datos */}
-            <div className="pos-side-scroll" style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: '14px', position: 'relative', zIndex: 60 }}>
-
-              {/* Cliente */}
-              <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px' }}>
-                  <h3 style={{ fontSize: '1rem', fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>Cliente</h3>
-                  {selectedCustomer && (
-                    <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      Cliente registrado
-                      {customPriceCount > 0 && <span style={{ color: 'var(--accent-success)', fontWeight: 700 }}>· {customPriceCount} precio(s) único(s)</span>}
-                    </div>
-                  )}
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.3fr) minmax(0, 1fr)', gap: '10px' }}>
-                  <div style={{ position: 'relative' }}>
-                    <label style={fieldLabelStyle}>Nombre del cliente</label>
-                    <input
-                      type="text"
-                      placeholder="Público General"
-                      value={clientName}
-                      onChange={e => {
-                        setClientName(e.target.value);
-                        setSelectedCustomerId('');
-                        setShowCustomerList(true);
-                      }}
-                      onFocus={() => setShowCustomerList(true)}
-                      onBlur={() => setShowCustomerList(false)}
-                      onKeyDown={e => {
-                        if (!showCustomerList || customerSuggestions.length === 0 || selectedCustomerId) return;
-                        // Sin esto, Enter abriría el cobro y Escape vaciaría el carrito.
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          selectCustomer(customerSuggestions[0]);
-                        } else if (e.key === 'Escape') {
-                          e.stopPropagation();
-                          setShowCustomerList(false);
-                        }
-                      }}
-                      style={fieldInputStyle}
-                    />
-                    {showCustomerList && !selectedCustomerId && customerSuggestions.length > 0 && (
-                      <div style={{ position: 'absolute', top: '100%', left: 0, width: 'max(100%, 280px)', marginTop: '4px', zIndex: 10, background: 'var(--bg-card)', border: '1px solid var(--border-medium)', borderRadius: '8px', boxShadow: 'var(--shadow-lg)', overflow: 'hidden' }}>
-                        {customerSuggestions.map(customer => {
-                          const priceCount = Object.keys(customer.customPrices || {}).length;
-                          return (
-                            <div
-                              key={customer.id}
-                              // onMouseDown se dispara antes del blur que cierra la lista.
-                              onMouseDown={e => { e.preventDefault(); selectCustomer(customer); }}
-                              onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-app)'}
-                              onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                              style={{ padding: '8px 12px', cursor: 'pointer', borderBottom: '1px solid var(--border-light)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}
-                            >
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontWeight: 600, fontSize: '0.875rem' }}>{customer.name}</div>
-                                <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{customer.documentId}</div>
-                              </div>
-                              {priceCount > 0 && <CustomPriceBadge />}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                  <div style={{ position: 'relative' }}>
-                    <label style={fieldLabelStyle}>RNC / Cédula</label>
-                    <input
-                      type="text"
-                      placeholder="Opcional"
-                      value={clientRnc}
-                      onChange={e => {
-                        const val = e.target.value;
-                        setClientRnc(val);
-                        const clean = val.replace(/[^0-9]/g, '');
-                        const registered = clean.length >= 9
-                          ? customers.find(c => (c.documentId || '').replace(/[^0-9]/g, '') === clean)
-                          : null;
-                        if (registered) {
-                          selectCustomer(registered);
-                          return;
-                        }
-                        setSelectedCustomerId('');
-                        if (clean.length === 9 || clean.length === 11) {
-                          lookupRnc(clean);
-                        }
-                      }}
-                      style={{ ...fieldInputStyle, border: `1px solid ${invoiceType === 'credito' && !clientRnc ? 'var(--accent-danger)' : 'var(--border-medium)'}` }}
-                    />
-                    {isSearchingRnc && <div style={{ position: 'absolute', right: '10px', top: '30px', fontSize: '10px', color: 'var(--accent-primary)' }}>Buscando...</div>}
-                  </div>
-                </div>
-              </div>
-
-              {/* Nivel de Precio */}
-              <div>
-                <label style={fieldLabelStyle}>Nivel de Precio</label>
-                <div style={{ display: 'flex', background: 'var(--bg-app)', padding: '3px', borderRadius: '8px', border: '1px solid var(--border-medium)', gap: '3px' }}>
-                  {[
-                    { id: 'normal', label: 'Público General', icon: <Users size={14} /> },
-                    { id: 'frequent', label: 'Frecuente', icon: <Star size={14} /> },
-                    { id: 'wholesale', label: 'Mayorista', icon: <Briefcase size={14} /> }
-                  ].map(level => (
-                    <button
-                      key={level.id}
-                      onClick={() => setPriceLevel(level.id as any)}
-                      style={{
-                        flex: 1,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: '5px',
-                        padding: '6px 4px',
-                        borderRadius: '6px',
-                        border: 'none',
-                        background: priceLevel === level.id ? 'var(--accent-primary)' : 'transparent',
-                        color: priceLevel === level.id ? '#FFFFFF' : 'var(--text-secondary)',
-                        fontWeight: priceLevel === level.id ? 700 : 500,
-                        cursor: 'pointer',
-                        transition: 'all 0.2s ease',
-                        fontSize: '0.78rem',
-                        whiteSpace: 'nowrap'
-                      }}
-                    >
-                      {level.icon}
-                      {level.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Mecánico Asignado */}
-              {hasFeature('mechanics') && (
-                <div>
-                  <label style={fieldLabelStyle}>Mecánico</label>
-                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                    <button
-                      onClick={() => setSelectedMechanic('')}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '5px',
-                        padding: '5px 12px',
-                        borderRadius: '20px',
-                        border: selectedMechanic === '' ? '2px solid var(--accent-primary)' : '1px solid var(--border-medium)',
-                        background: selectedMechanic === '' ? 'var(--accent-primary-alpha, rgba(37, 99, 235, 0.1))' : 'var(--bg-app)',
-                        color: selectedMechanic === '' ? 'var(--accent-primary)' : 'var(--text-secondary)',
-                        fontWeight: selectedMechanic === '' ? 700 : 500,
-                        cursor: 'pointer',
-                        transition: 'all 0.2s ease',
-                        fontSize: '0.8rem'
-                      }}
-                    >
-                      <X size={13} />
-                      Ninguno
-                    </button>
-                    {mechanics.map(m => (
-                      <button
-                        key={m.id}
-                        onClick={() => setSelectedMechanic(m.id)}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '5px',
-                          padding: '5px 12px',
-                          borderRadius: '20px',
-                          border: selectedMechanic === m.id ? '2px solid var(--accent-primary)' : '1px solid var(--border-medium)',
-                          background: selectedMechanic === m.id ? 'var(--accent-primary-alpha, rgba(37, 99, 235, 0.1))' : 'var(--bg-app)',
-                          color: selectedMechanic === m.id ? 'var(--accent-primary)' : 'var(--text-primary)',
-                          fontWeight: selectedMechanic === m.id ? 700 : 500,
-                          cursor: 'pointer',
-                          transition: 'all 0.2s ease',
-                          fontSize: '0.8rem'
-                        }}
-                      >
-                        <Wrench size={13} />
-                        {m.name}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Más datos del comprobante (colapsable; abierto en modo comprobante) */}
-              <div style={{ border: '1px solid var(--border-light)', borderRadius: '8px', overflow: 'hidden' }}>
-                <button
-                  type="button"
-                  onClick={() => setShowMoreData(v => !v)}
-                  style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', padding: '8px 12px', background: 'var(--bg-app)', border: 'none', cursor: 'pointer', color: 'var(--text-primary)', fontWeight: 600, fontSize: '0.82rem' }}
-                  aria-expanded={showMoreData}
-                >
-                  <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <FileText size={14} color="var(--text-secondary)" />
-                    Más datos del comprobante
-                    {isVoucherMode && invoiceType !== 'ticket' && (
-                      <span style={{ fontSize: '0.7rem', fontWeight: 700, color: 'var(--accent-primary)' }}>· {invoiceType === 'credito' ? 'B01' : 'B02'}</span>
-                    )}
-                  </span>
-                  {showMoreData ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-                </button>
-                {showMoreData && (
-                  <div style={{ padding: '10px 12px', display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '10px', borderTop: '1px solid var(--border-light)' }}>
-                    {isVoucherMode && (
-                      <>
-                        <div>
-                          <label style={fieldLabelStyle}>Tipo de Factura</label>
-                          <select value={invoiceType} onChange={e => setInvoiceType(e.target.value as any)} style={fieldInputStyle}>
-                            <option value="ticket">Ticket Normal (Sin NCF)</option>
-                            <option value="consumo">Consumo (B02)</option>
-                            <option value="credito">Crédito Fiscal (B01)</option>
-                          </select>
-                        </div>
-                        <div>
-                          <label style={{ ...fieldLabelStyle, display: 'flex', alignItems: 'center', gap: '4px' }}><Calendar size={12} /> Fecha de Emisión</label>
-                          <input type="date" value={saleDate} onChange={e => setSaleDate(e.target.value)} style={fieldInputStyle} />
-                        </div>
-                      </>
-                    )}
-                    <div style={{ gridColumn: '1 / -1' }}>
-                      <label style={{ ...fieldLabelStyle, display: 'flex', alignItems: 'center', gap: '4px' }}><MapPin size={12} /> Dirección del cliente</label>
-                      <input type="text" placeholder="Opcional" value={clientAddress} onChange={e => setClientAddress(e.target.value)} style={fieldInputStyle} />
-                    </div>
-                    <div style={{ gridColumn: isVoucherMode ? 'auto' : '1 / -1' }}>
-                      <label style={{ ...fieldLabelStyle, display: 'flex', alignItems: 'center', gap: '4px' }}><StickyNote size={12} /> Nota / Dirección</label>
-                      <input type="text" placeholder="Ej. Entregar en puerta trasera..." value={saleNote} onChange={e => setSaleNote(e.target.value)} style={fieldInputStyle} />
-                    </div>
-                    {isVoucherMode && (
-                      <div>
-                        <label style={{ ...fieldLabelStyle, display: 'flex', alignItems: 'center', gap: '4px' }}><FileText size={12} /> Documento / Referencia</label>
-                        <input type="text" placeholder="Ej. Orden de compra #" value={voucherDocument} onChange={e => setVoucherDocument(e.target.value)} style={fieldInputStyle} />
-                      </div>
-                    )}
-                  </div>
+                    })}
+                  </tbody>
                 )}
-              </div>
-            </div>
-
-            {/* Resumen y Cobro: siempre visible al fondo */}
-            <div className="pos-summary-card pos-checkout-bar" style={{ flexShrink: 0, padding: '14px 16px', borderTop: '1px solid var(--border-light)', borderRadius: '0 0 var(--radius-md, 12px) var(--radius-md, 12px)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <h3 style={{ fontSize: '1rem', fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>Resumen</h3>
-              <div className="flex-between" style={{ fontSize: '0.88rem', color: 'var(--text-secondary)' }}>
-                <span>Subtotal</span>
-                <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{currency}{subtotal.toFixed(2)}</span>
-              </div>
-              <div className="flex-between" style={{ fontSize: '0.88rem', color: 'var(--text-secondary)' }}>
-                <span>ITBIS{taxEnabled ? ` (${Math.round(taxRateVal * 100)}%)` : ''}</span>
-                <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{currency}{tax.toFixed(2)}</span>
-              </div>
-              <div className="flex-between" style={{ paddingTop: '8px', borderTop: '2px dashed var(--border-medium)', alignItems: 'baseline' }}>
-                <span style={{ fontSize: '1.15rem', fontWeight: 700 }}>Total</span>
-                <span style={{ fontSize: '1.9rem', fontWeight: 800, color: 'var(--accent-primary)', lineHeight: 1.1 }}>{currency}{total.toFixed(2)}</span>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '6px' }}>
-                {(['Efectivo', 'Tarjeta', 'Transferencia', 'Crédito'] as const).map(method => {
-                  const isActive = paymentMethod === method;
-                  const isCred = method === 'Crédito';
-                  return (
-                    <button
-                      key={method}
-                      type="button"
-                      onClick={() => setPaymentMethod(method)}
-                      className={`btn ${isActive ? 'btn-primary' : 'btn-outline'}`}
-                      style={{
-                        padding: '7px 4px',
-                        fontSize: '0.76rem',
-                        fontWeight: 700,
-                        borderRadius: '20px',
-                        ...(isCred && isActive
-                          ? { background: '#D97706', borderColor: '#D97706', color: '#FFFFFF' }
-                          : isCred
-                          ? { borderColor: '#D97706', color: '#D97706' }
-                          : {}),
-                      }}
-                    >
-                      {method}
-                    </button>
-                  );
-                })}
-              </div>
-              {paymentMethod === 'Crédito' && !clientName.trim() && (
-                <div style={{ fontSize: '0.74rem', color: '#D97706', fontWeight: 600, textAlign: 'center' }}>
-                  Venta a crédito: indica o selecciona el cliente arriba o al confirmar.
+              </table>
+              {cart.length === 0 && (
+                <div className="pos-cart-empty">
+                  <ShoppingCart size={28} style={{ opacity: 0.28, marginBottom: '8px' }} />
+                  <p style={{ margin: '0 0 4px 0', fontSize: '0.88rem', fontWeight: 600, color: 'var(--text-secondary)' }}>No hay productos en la venta</p>
+                  <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--text-muted)' }}>Usa el buscador o presiona F2 para escanear un artículo.</p>
                 </div>
               )}
-
-              <button data-guide="pos-checkout-btn" data-checkout-btn="true" className="btn btn-primary" onClick={openPaymentModal} style={{ width: '100%', padding: '14px', fontSize: '1.15rem', fontWeight: 800, borderRadius: '10px', ...(paymentMethod === 'Crédito' ? { background: '#D97706', borderColor: '#D97706' } : {}) }} disabled={cart.length === 0}>
-                {paymentMethod === 'Crédito' ? 'Registrar Crédito (Enter)' : 'Cobrar (Enter)'}
-              </button>
             </div>
           </div>
         </div>
+
+        {/* ===================== COLUMNA DERECHA: RESUMEN DE VENTAS (UNIDO POR LÍNEA DE 1PX) ===================== */}
+        <aside className="pos-right-col pos-checkout-bar">
+          {/* Cabecera del Resumen */}
+          <div style={{ padding: '10px 18px', borderBottom: '1px solid var(--border-medium)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0 }}>
+            <h2 style={{ fontSize: '0.9rem', fontWeight: 800, margin: 0, color: 'var(--text-primary)', letterSpacing: '-0.01em' }}>Resumen de ventas</h2>
+            <span className="pos-num" style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+              {cartItemCount} {cartItemCount === 1 ? 'artículo' : 'artículos'}
+            </span>
+          </div>
+
+          <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
+            {/* Referencia rápida de cliente, tarifa y condición */}
+            <div style={{ padding: '12px 18px', borderBottom: '1px solid var(--border-light)', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '0.81rem' }}>
+              <div className="flex-between" style={{ gap: '8px' }}>
+                <span style={{ color: 'var(--text-secondary)' }}>Cliente</span>
+                <strong style={{ color: isCreditSaleMode && !clientName.trim() ? 'var(--pos-credit-text)' : 'var(--text-primary)', maxWidth: '185px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', textAlign: 'right' }}>
+                  {clientName.trim() || (isCreditSaleMode ? 'Sin seleccionar' : 'Público General')}
+                </strong>
+              </div>
+              {clientRnc && (
+                <div className="flex-between" style={{ gap: '8px' }}>
+                  <span style={{ color: 'var(--text-secondary)' }}>RNC / Cédula</span>
+                  <span className="pos-num" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{clientRnc}</span>
+                </div>
+              )}
+              {clientPhone.trim() && (
+                <div className="flex-between" style={{ gap: '8px' }}>
+                  <span style={{ color: 'var(--text-secondary)' }}>Teléfono</span>
+                  <span className="pos-num" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{clientPhone}</span>
+                </div>
+              )}
+              <div className="flex-between" style={{ gap: '8px' }}>
+                <span style={{ color: 'var(--text-secondary)' }}>Tarifa</span>
+                <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                  {priceLevel === 'frequent' ? 'Frecuente' : priceLevel === 'wholesale' ? 'Mayorista' : 'Público General'}
+                </span>
+              </div>
+              <div className="flex-between" style={{ gap: '8px' }}>
+                <span style={{ color: 'var(--text-secondary)' }}>Condición</span>
+                <strong style={{ color: isCreditSaleMode ? 'var(--pos-credit-text)' : 'var(--text-primary)' }}>
+                  {isCreditSaleMode ? 'Venta a Crédito' : 'Contado'}
+                </strong>
+              </div>
+              {isVoucherMode && (
+                <div className="flex-between" style={{ gap: '8px' }}>
+                  <span style={{ color: 'var(--text-secondary)' }}>Comprobante</span>
+                  <strong className="pos-num" style={{ color: 'var(--pos-accent-text)' }}>
+                    {invoiceType === 'credito' ? 'Crédito Fiscal' : invoiceType === 'consumo' ? 'Consumo' : 'Ticket'}
+                    {nextNcfPreview ? ` (${nextNcfPreview})` : ''}
+                  </strong>
+                </div>
+              )}
+              {hasFeature('mechanics') && selectedMechanic && (
+                <div className="flex-between" style={{ gap: '8px' }}>
+                  <span style={{ color: 'var(--text-secondary)' }}>Mecánico</span>
+                  <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{mechanics.find(m => m.id === selectedMechanic)?.name || '—'}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Desglose financiero */}
+            <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border-light)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <div className="flex-between" style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                <span>Subtotal</span>
+                <span className="pos-num" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{currency}{subtotal.toFixed(2)}</span>
+              </div>
+              <div className="flex-between" style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                <span>ITBIS{taxEnabled ? ` (${Math.round(taxRateVal * 100)}%)` : ''}</span>
+                <span className="pos-num" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{currency}{tax.toFixed(2)}</span>
+              </div>
+              {deliveryFeeVal > 0 && (
+                <div className="flex-between" style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                  <span>Envío / Delivery</span>
+                  <span className="pos-num" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{currency}{deliveryFeeVal.toFixed(2)}</span>
+                </div>
+              )}
+              <div className="flex-between" style={{ paddingTop: '10px', borderTop: '1px solid var(--border-medium)', alignItems: 'baseline' }}>
+                <span style={{ fontSize: '0.98rem', fontWeight: 700, color: 'var(--text-primary)' }}>Total</span>
+                <span className="pos-num" style={{ fontSize: '1.9rem', fontWeight: 800, color: 'var(--pos-accent-text)', lineHeight: 1.05, letterSpacing: '-0.025em' }}>
+                  {currency}{total.toFixed(2)}
+                </span>
+              </div>
+              {isCreditSaleMode && (
+                <div style={{ paddingTop: '8px', borderTop: '1px solid var(--pos-credit-border)', display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '0.84rem' }}>
+                  {parsedCreditDownPayment > 0 && (
+                    <div className="flex-between">
+                      <span style={{ color: 'var(--text-secondary)' }}>Abono inicial</span>
+                      <strong className="pos-num" style={{ color: 'var(--accent-success)' }}>{currency}{Math.min(total, parsedCreditDownPayment).toFixed(2)}</strong>
+                    </div>
+                  )}
+                  <div className="flex-between">
+                    <span style={{ fontWeight: 700, color: 'var(--pos-credit-text)' }}>Saldo pendiente</span>
+                    <strong className="pos-num" style={{ color: 'var(--pos-credit-text)', fontSize: '1.05rem' }}>{currency}{creditBalancePreview.toFixed(2)}</strong>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Método de pago (o método del abono si es crédito con abono inicial) */}
+            <div style={{ padding: '12px 18px', borderBottom: '1px solid var(--border-light)' }}>
+              {isCreditSaleMode && parsedCreditDownPayment <= 0 ? (
+                <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                  <span>Cobro inicial</span>
+                  <strong style={{ color: 'var(--pos-credit-text)' }}>Sin abono (100% a crédito)</strong>
+                </div>
+              ) : (
+                <>
+                  <div style={{ fontSize: '0.73rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '7px' }}>
+                    {isCreditSaleMode ? 'Método del abono' : 'Método de pago'}
+                  </div>
+                  <div className="pos-segment" style={{ gridTemplateColumns: '0.92fr 0.82fr 1.26fr', height: '35px' }}>
+                    {(['Efectivo', 'Tarjeta', 'Transferencia'] as const).map((method) => {
+                      const isActive = paymentMethod === method;
+                      return (
+                        <button
+                          key={method}
+                          type="button"
+                          onClick={() => setPaymentMethod(method)}
+                          className={`pos-segment-btn${isActive ? ' is-active' : ''}`}
+                          style={{ fontSize: '0.77rem' }}
+                        >
+                          {method}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Botón único de Cobro */}
+          <div style={{ padding: '14px 18px', borderTop: '1px solid var(--border-medium)', background: 'var(--pos-surface)', flexShrink: 0 }}>
+            <button
+              type="button"
+              data-guide="pos-checkout-btn"
+              data-checkout-btn="true"
+              className="pos-checkout-btn"
+              onClick={handleCheckoutTrigger}
+              disabled={cart.length === 0}
+            >
+              Cobrar (Enter)
+            </button>
+          </div>
+        </aside>
       </div>
 
-      {/* --- MODALS --- */}
-      {modifierItem && (
-        <div className="checkout-modal-overlay" onClick={() => setModifierItem(null)} style={{ background: 'rgba(0,0,0,0.4)', zIndex: 999 }}>
-          <div className="checkout-modal" onClick={e => e.stopPropagation()} style={{ width: '300px', textAlign: 'left', padding: '24px' }}>
-            <h3 style={{ marginBottom: '16px', fontWeight: 700 }}>Modificar: {modifierItem.name}</h3>
+      {/* --- MODALS (PLANOS, SEPARADOS SOLO POR LÍNEAS FINAS) --- */}
+      {modifierItem && createPortal(
+        <div className="checkout-modal-overlay" onClick={() => setModifierItem(null)} style={{ zIndex: 9999, padding: '12px' }}>
+          <div className="checkout-modal pos-modal-flat" onClick={e => e.stopPropagation()} style={{ width: '100%', maxWidth: '340px', textAlign: 'left' }}>
+            <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border-medium)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+              <h3 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 700, color: 'var(--text-primary)' }}>Modificar artículo</h3>
+              <button type="button" onClick={() => setModifierItem(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-secondary)', display: 'flex', padding: '2px' }} aria-label="Cerrar"><X size={18} /></button>
+            </div>
             <form onSubmit={applyModifier}>
-              <div style={{ marginBottom: '12px' }}>
-                <label style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>Descuento (%)</label>
-                <input type="number" min="0" max="100" value={modifierItem.discount} onChange={e => setModifierItem({...modifierItem, discount: parseInt(e.target.value) || 0})} style={{ width: '100%', padding: '8px', borderRadius: '4px', border: '1px solid var(--border-medium)' }} />
+              <div style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{modifierItem.name}</div>
+                <div>
+                  <label style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '4px' }}>Descuento (%)</label>
+                  <input type="number" min="0" max="100" value={modifierItem.discount} onChange={e => setModifierItem({...modifierItem, discount: parseInt(e.target.value) || 0})} className="pos-num" style={{ width: '100%', height: '34px', padding: '0 10px', borderRadius: '6px', border: '1px solid var(--border-medium)', background: 'var(--pos-input-bg)', color: 'var(--text-primary)', fontSize: '0.85rem', outline: 'none' }} />
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '4px' }}>Nota (Opcional)</label>
+                  <input type="text" placeholder="Ej. Sin empaque" value={modifierItem.note} onChange={e => setModifierItem({...modifierItem, note: e.target.value})} style={{ width: '100%', height: '34px', padding: '0 10px', borderRadius: '6px', border: '1px solid var(--border-medium)', background: 'var(--pos-input-bg)', color: 'var(--text-primary)', fontSize: '0.85rem', outline: 'none' }} />
+                </div>
               </div>
-              <div style={{ marginBottom: '20px' }}>
-                <label style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginBottom: '4px' }}>Nota (Opcional)</label>
-                <input type="text" placeholder="Ej. Sin azúcar" value={modifierItem.note} onChange={e => setModifierItem({...modifierItem, note: e.target.value})} style={{ width: '100%', padding: '8px', borderRadius: '4px', border: '1px solid var(--border-medium)' }} />
-              </div>
-              <div style={{ display: 'flex', gap: '8px' }}>
+              <div style={{ padding: '12px 16px', borderTop: '1px solid var(--border-light)', display: 'flex', gap: '8px' }}>
                 <button type="button" className="btn btn-outline" onClick={() => setModifierItem(null)} style={{ flex: 1 }}>Cancelar</button>
                 <button type="submit" className="btn btn-primary" style={{ flex: 1 }}>Aplicar</button>
               </div>
             </form>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {isPaymentModalOpen && createPortal(
-        <div className="checkout-modal-overlay" onClick={() => setIsPaymentModalOpen(false)} style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.6)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 9999, padding: '16px' }}>
-          <div className="checkout-modal" onClick={e => e.stopPropagation()} style={{ width: '100%', maxWidth: '450px', maxHeight: '90vh', padding: '0', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+        <div className="checkout-modal-overlay" onClick={() => setIsPaymentModalOpen(false)} style={{ position: 'fixed', inset: 0, zIndex: 9999, padding: '12px' }}>
+          <div className="checkout-modal pos-modal-flat" onClick={e => e.stopPropagation()} style={{ width: '100%', maxWidth: '420px', maxHeight: '92vh', display: 'flex', flexDirection: 'column' }}>
             {/* Header */}
-            <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--border-light)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'var(--bg-app)', flexShrink: 0 }}>
-              <h2 style={{ fontSize: '1.3rem', fontWeight: 800, margin: 0 }}>Completar Pago</h2>
-              <button onClick={() => setIsPaymentModalOpen(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-secondary)' }}><X size={24} /></button>
+            <div style={{ padding: '13px 18px', borderBottom: '1px solid var(--border-medium)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0, background: 'var(--pos-strip-bg)' }}>
+              <h2 style={{ fontSize: '1rem', fontWeight: 800, margin: 0, color: 'var(--text-primary)' }}>Completar Pago</h2>
+              <button type="button" onClick={() => setIsPaymentModalOpen(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-secondary)', display: 'flex', padding: '2px' }} aria-label="Cerrar"><X size={18} /></button>
             </div>
-            
-            {/* Body */}
+
+            {/* Body unificado con líneas de separación */}
             <div style={{ display: 'flex', flexDirection: 'column', overflowY: 'auto', flex: 1 }}>
-              <div style={{ padding: '20px', background: 'var(--bg-app)' }}>
-                <div style={{ textAlign: 'center', marginBottom: '20px', padding: '16px', background: 'var(--bg-card)', borderRadius: '12px', border: '1px solid var(--border-light)' }}>
-                  <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)', marginBottom: '4px', marginTop: 0 }}>Total a Pagar</p>
-                  <p style={{ fontSize: '2.5rem', fontWeight: 800, color: 'var(--accent-primary)', margin: 0 }}>{currency}{total.toFixed(2)}</p>
+              {/* Total */}
+              <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border-light)', display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '12px' }}>
+                <div>
+                  <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Total a pagar</div>
                   {cart.some(item => item.isCustomPrice) && (
-                    <p style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--accent-success)', margin: '4px 0 0' }}>
-                      Incluye {cart.filter(item => item.isCustomPrice).length} precio(s) único(s) de {clientName}
-                    </p>
+                    <div style={{ fontSize: '0.73rem', fontWeight: 600, color: 'var(--accent-success)', marginTop: '2px' }}>
+                      {cart.filter(item => item.isCustomPrice).length} precio(s) único(s) para {clientName}
+                    </div>
                   )}
                 </div>
+                <div className="pos-num" style={{ fontSize: '1.95rem', fontWeight: 800, color: 'var(--pos-accent-text)', lineHeight: 1.05, letterSpacing: '-0.025em' }}>
+                  {currency}{total.toFixed(2)}
+                </div>
+              </div>
 
-                <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '8px' }}>Método de Pago</label>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '18px' }}>
-                  {(['Efectivo', 'Tarjeta', 'Transferencia', 'Crédito'] as const).map(method => {
+              {/* Método de pago */}
+              <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border-light)' }}>
+                <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '8px' }}>Método de pago</label>
+                <div className="pos-modal-seg">
+                  {(['Efectivo', 'Tarjeta', 'Transferencia'] as const).map((method) => {
                     const isActive = paymentMethod === method;
-                    const isCred = method === 'Crédito';
                     return (
-                      <button 
+                      <button
                         key={method}
+                        type="button"
                         onClick={() => { setPaymentMethod(method); setAmountReceived(''); }}
-                        className={`btn ${isActive ? 'btn-primary' : 'btn-outline'}`}
-                        style={{
-                          padding: '11px 8px',
-                          fontSize: '0.9rem',
-                          fontWeight: 700,
-                          ...(isCred && isActive
-                            ? { background: '#D97706', borderColor: '#D97706', color: '#FFFFFF' }
-                            : isCred
-                            ? { borderColor: '#D97706', color: '#D97706' }
-                            : {}),
-                        }}
+                        className={isActive ? 'is-active' : ''}
                       >
                         {method}
                       </button>
                     );
                   })}
                 </div>
-
-                {paymentMethod === 'Efectivo' ? (
-                  <div style={{ marginBottom: '16px', animation: 'fadeIn 0.3s ease' }}>
-                    <label style={{ display: 'block', fontSize: '0.9rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '12px' }}>Monto Recibido</label>
-                    <div style={{ display: 'flex', gap: '12px', marginBottom: '16px' }}>
-                      <input 
-                        type="text" 
-                        autoFocus
-                        placeholder="0.00"
-                        value={amountReceived}
-                        onChange={e => {
-                          const val = e.target.value.replace(/[^0-9.,]/g, '').replace(',', '.');
-                          setAmountReceived(val);
-                        }}
-                        style={{ flex: 1, padding: '16px', fontSize: '1.5rem', fontWeight: 700, borderRadius: 'var(--radius-sm)', border: '2px solid var(--border-medium)', background: 'var(--bg-card)', color: 'var(--text-primary)', outline: 'none' }}
-                      />
-                      <button className="btn btn-outline" onClick={() => setAmountReceived(total.toFixed(2))} style={{ padding: '0 20px', fontWeight: 700, fontSize: '1.1rem' }}>Exacto</button>
-                    </div>
-                    
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px', marginBottom: '16px' }}>
-                      {[20, 50, 100, 500].map(amt => (
-                        <button key={amt} onClick={() => setAmountReceived(amt.toString())} className="btn btn-outline" style={{ padding: '12px', fontSize: '1.1rem', fontWeight: 700, color: 'var(--accent-success)' }}>
-                          {currency}{amt}
-                        </button>
-                      ))}
-                    </div>
-
-                    {amountReceived !== '' && !isNaN(parseFloat(amountReceived)) && (
-                      <div style={{ background: parseFloat(amountReceived) >= total ? 'rgba(16, 185, 129, 0.1)' : 'rgba(239, 68, 68, 0.1)', padding: '16px', borderRadius: '12px', border: `1px solid ${parseFloat(amountReceived) >= total ? 'var(--accent-success)' : 'var(--accent-danger)'}`, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <span style={{ fontWeight: 700, color: 'var(--text-secondary)', fontSize: '1.1rem' }}>
-                          {parseFloat(amountReceived) >= total ? 'Cambio a devolver:' : 'Falta:'}
-                        </span>
-                        <span style={{ fontSize: '1.8rem', fontWeight: 800, color: parseFloat(amountReceived) >= total ? 'var(--accent-success)' : 'var(--accent-danger)' }}>
-                          {currency}{Math.abs(parseFloat(amountReceived) - total).toFixed(2)}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                ) : paymentMethod === 'Crédito' ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '8px' }} data-ignore-pos-enter="true">
-                    {/* Cliente obligatorio para crédito */}
-                    <div style={{ padding: '12px', borderRadius: '10px', background: 'var(--bg-card)', border: `1px solid ${clientName.trim() ? 'var(--border-medium)' : 'var(--accent-danger)'}` }}>
-                      <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, color: clientName.trim() ? 'var(--text-secondary)' : 'var(--accent-danger)', marginBottom: '6px' }}>
-                        Cliente (Obligatorio para Crédito)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="Nombre completo del cliente..."
-                        value={clientName}
-                        onChange={(e) => {
-                          setClientName(e.target.value);
-                          setSelectedCustomerId('');
-                        }}
-                        style={{ width: '100%', padding: '9px 10px', borderRadius: '8px', border: '1px solid var(--border-medium)', background: 'var(--bg-app)', color: 'var(--text-primary)', fontWeight: 600, fontSize: '0.9rem', outline: 'none' }}
-                      />
-                      {!selectedCustomerId && customerSuggestions.length > 0 && (
-                        <div style={{ marginTop: '6px', display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                          {customerSuggestions.slice(0, 4).map((c) => (
-                            <button
-                              key={c.id}
-                              type="button"
-                              onClick={() => selectCustomer(c)}
-                              style={{ padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--accent-primary)', background: 'var(--accent-primary-light)', color: 'var(--accent-primary)', fontSize: '0.74rem', fontWeight: 700, cursor: 'pointer' }}
-                            >
-                              {c.name}{c.documentId ? ` (${c.documentId})` : ''}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      {selectedCustomer && (
-                        <div style={{ marginTop: '5px', fontSize: '0.74rem', color: 'var(--accent-success)', fontWeight: 600 }}>
-                          Cliente registrado vinculado{selectedCustomer.documentId ? ` · Doc: ${selectedCustomer.documentId}` : ''}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Abono inicial opcional */}
-                    <div style={{ padding: '12px', borderRadius: '10px', background: 'var(--bg-card)', border: '1px solid var(--border-medium)' }}>
-                      <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '6px' }}>
-                        Abono Inicial (Opcional — deja 0 si queda todo a crédito)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="0.00"
-                        value={creditDownPayment}
-                        onChange={(e) => {
-                          const val = e.target.value.replace(/[^0-9.,]/g, '').replace(',', '.');
-                          setCreditDownPayment(val);
-                        }}
-                        style={{ width: '100%', padding: '9px 10px', borderRadius: '8px', border: '1px solid var(--border-medium)', background: 'var(--bg-app)', color: 'var(--text-primary)', fontWeight: 800, fontSize: '1.05rem', outline: 'none' }}
-                      />
-                      {(parseFloat(creditDownPayment) || 0) > 0 && (
-                        <div style={{ marginTop: '8px' }}>
-                          <span style={{ display: 'block', fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '5px' }}>
-                            Método del abono inicial:
-                          </span>
-                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px' }}>
-                            {(['Efectivo', 'Tarjeta', 'Transferencia'] as const).map((m) => (
-                              <button
-                                key={m}
-                                type="button"
-                                onClick={() => setCreditDownPaymentMethod(m)}
-                                className={`btn ${creditDownPaymentMethod === m ? 'btn-primary' : 'btn-outline'}`}
-                                style={{ padding: '6px 4px', fontSize: '0.76rem', fontWeight: 700 }}
-                              >
-                                {m}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Plazo y fecha límite */}
-                    <div style={{ padding: '12px', borderRadius: '10px', background: 'var(--bg-card)', border: '1px solid var(--border-medium)' }}>
-                      <div className="flex-between" style={{ marginBottom: '6px' }}>
-                        <label style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-secondary)' }}>Plazo / Fecha límite</label>
-                        <div style={{ display: 'flex', gap: '4px' }}>
-                          {[7, 15, 30, 60].map((d) => (
-                            <button
-                              key={d}
-                              type="button"
-                              onClick={() => {
-                                setCreditTermDays(d);
-                                setCreditDueDate(addDaysToIsoDate(toDayKey(new Date()), d));
-                              }}
-                              style={{
-                                padding: '3px 7px',
-                                borderRadius: '6px',
-                                border: `1px solid ${creditTermDays === d ? '#D97706' : 'var(--border-medium)'}`,
-                                background: creditTermDays === d ? 'rgba(217,119,6,0.14)' : 'var(--bg-app)',
-                                color: creditTermDays === d ? '#D97706' : 'var(--text-secondary)',
-                                fontSize: '0.72rem',
-                                fontWeight: 700,
-                                cursor: 'pointer',
-                              }}
-                            >
-                              {d}d
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                      <input
-                        type="date"
-                        value={creditDueDate}
-                        onChange={(e) => setCreditDueDate(e.target.value)}
-                        style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--border-medium)', background: 'var(--bg-app)', color: 'var(--text-primary)', fontSize: '0.86rem', outline: 'none' }}
-                      />
-                    </div>
-
-                    {/* Resumen de saldo a crédito */}
-                    {(() => {
-                      const dp = Math.max(0, Math.min(total, parseFloat(creditDownPayment) || 0));
-                      const bal = Math.max(0, roundMoney(total - dp));
-                      return (
-                        <div style={{ padding: '12px 14px', borderRadius: '10px', background: 'rgba(217, 119, 6, 0.1)', border: '1px solid #D97706', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <div>
-                            <div style={{ fontSize: '0.76rem', fontWeight: 700, color: '#B45309' }}>Saldo Pendiente a Crédito</div>
-                            <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>Abono inicial: {currency}{dp.toFixed(2)}</div>
-                          </div>
-                          <div style={{ fontSize: '1.5rem', fontWeight: 800, color: '#B45309' }}>
-                            {currency}{bal.toFixed(2)}
-                          </div>
-                        </div>
-                      );
-                    })()}
-                  </div>
-                ) : (
-                  <div style={{ marginBottom: '16px', padding: '32px', textAlign: 'center', background: 'var(--bg-card)', border: '1px solid var(--border-light)', borderRadius: '12px' }}>
-                    <CreditCard size={48} color="var(--text-muted)" style={{ marginBottom: '16px' }} />
-                    <p style={{ fontSize: '1rem', color: 'var(--text-secondary)', margin: 0 }}>Esperando cobro por terminal o verificación...</p>
-                  </div>
-                )}
               </div>
+
+              {/* Detalle según método */}
+              {paymentMethod === 'Efectivo' ? (
+                <div style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                  <label style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-secondary)' }}>Monto recibido</label>
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <input
+                      type="text"
+                      autoFocus
+                      placeholder="0.00"
+                      value={amountReceived}
+                      onChange={e => {
+                        const val = e.target.value.replace(/[^0-9.,]/g, '').replace(',', '.');
+                        setAmountReceived(val);
+                      }}
+                      className="pos-num"
+                      style={{ flex: 1, height: '44px', padding: '0 12px', fontSize: '1.28rem', fontWeight: 700, borderRadius: '6px', border: '1px solid var(--border-medium)', background: 'var(--pos-input-bg)', color: 'var(--text-primary)', outline: 'none' }}
+                    />
+                    <button type="button" className="btn btn-outline" onClick={() => setAmountReceived(total.toFixed(2))} style={{ height: '44px', padding: '0 14px', fontWeight: 700, fontSize: '0.86rem' }}>Exacto</button>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '6px' }}>
+                    {[20, 50, 100, 500].map(amt => (
+                      <button key={amt} type="button" onClick={() => setAmountReceived(amt.toString())} className="btn btn-outline pos-num" style={{ padding: '8px 4px', fontSize: '0.88rem', fontWeight: 700, color: 'var(--accent-success)' }}>
+                        {currency}{amt}
+                      </button>
+                    ))}
+                  </div>
+
+                  {amountReceived !== '' && !isNaN(parseFloat(amountReceived)) && (
+                    <div style={{ paddingTop: '10px', borderTop: '1px solid var(--border-light)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span style={{ fontWeight: 700, color: 'var(--text-secondary)', fontSize: '0.88rem' }}>
+                        {parseFloat(amountReceived) >= total ? 'Cambio a devolver' : 'Falta'}
+                      </span>
+                      <span className="pos-num" style={{ fontSize: '1.4rem', fontWeight: 800, color: parseFloat(amountReceived) >= total ? 'var(--accent-success)' : 'var(--accent-danger)' }}>
+                        {currency}{Math.abs(parseFloat(amountReceived) - total).toFixed(2)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div style={{ padding: '18px', display: 'flex', alignItems: 'center', gap: '12px', color: 'var(--text-secondary)' }}>
+                  <CreditCard size={22} color="var(--pos-accent-text)" style={{ flexShrink: 0 }} />
+                  <span style={{ fontSize: '0.88rem' }}>Confirmar cobro por {paymentMethod.toLowerCase()}.</span>
+                </div>
+              )}
             </div>
 
             {/* Footer */}
-            <div style={{ padding: '16px 20px', borderTop: '1px solid var(--border-light)', background: 'var(--bg-card)' }}>
-              <button 
+            <div style={{ padding: '13px 18px', borderTop: '1px solid var(--border-medium)', background: 'var(--pos-strip-bg)' }}>
+              <button
+                type="button"
                 data-checkout-btn="true"
-                className="btn btn-primary" 
+                className="btn btn-primary pos-num"
                 onClick={confirmPaymentFromModal}
-                style={{ width: '100%', padding: '16px', fontSize: '1.12rem', fontWeight: 800, ...(paymentMethod === 'Crédito' ? { background: '#D97706', borderColor: '#D97706' } : {}) }}
+                style={{ width: '100%', height: '44px', fontSize: '0.96rem', fontWeight: 800 }}
               >
-                {paymentMethod === 'Crédito'
-                  ? `Confirmar Venta a Crédito (${currency}${total.toFixed(2)})`
-                  : `Confirmar Pago de ${currency}${total.toFixed(2)}`}
+                Confirmar Pago ({currency}{total.toFixed(2)})
               </button>
             </div>
           </div>
@@ -1792,61 +2391,66 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
       )}
 
       {isCheckoutOpen && createPortal(
-        <div className="checkout-modal-overlay" style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.6)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 9999, padding: '16px' }}>
-          <div className="checkout-modal" style={{ width: '100%', maxWidth: '400px', padding: '24px', display: 'flex', flexDirection: 'column', alignItems: 'center', overflow: 'hidden' }}>
+        <div className="checkout-modal-overlay" style={{ position: 'fixed', inset: 0, zIndex: 9999, padding: '12px' }}>
+          <div className="checkout-modal pos-modal-flat" style={{ width: '100%', maxWidth: '380px', display: 'flex', flexDirection: 'column' }}>
             {checkoutStep === 'processing' ? (
-              <>
-                <div className="loader" style={{ margin: '20px' }}><svg viewBox="0 0 80 80"><circle r="32" cy="40" cx="40" id="test"></circle></svg></div>
-                <h2 style={{ fontSize: '1.5rem', fontWeight: 700 }}>Procesando Pago...</h2>
-                <p style={{ color: 'var(--text-secondary)' }}>Comunicando con el terminal</p>
-              </>
+              <div style={{ padding: '28px 20px', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                <div className="loader" style={{ margin: '10px' }}><svg viewBox="0 0 80 80"><circle r="32" cy="40" cx="40" id="test"></circle></svg></div>
+                <h2 style={{ fontSize: '1.15rem', fontWeight: 700, margin: '8px 0 4px', color: 'var(--text-primary)' }}>Procesando pago...</h2>
+                <p style={{ color: 'var(--text-secondary)', margin: 0, fontSize: '0.85rem' }}>Registrando operación</p>
+              </div>
             ) : (
               <>
-                <svg className="success-checkmark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52" style={{ margin: '0 auto 16px' }}>
-                  <circle className="success-checkmark__circle" cx="26" cy="26" r="25" fill="none"/>
-                  <path className="success-checkmark__check" fill="none" d="M14.1 27.2l7.1 7.2 16.7-16.8"/>
-                </svg>
-                <h2 style={{ fontSize: '1.8rem', fontWeight: 800, color: lastCompletedSale?.isCredit ? '#D97706' : 'var(--accent-success)', marginTop: '-10px' }}>
-                  {lastCompletedSale?.isCredit ? '¡Crédito Registrado!' : '¡Venta Exitosa!'}
-                </h2>
+                <div style={{ padding: '20px 20px 14px', textAlign: 'center', borderBottom: '1px solid var(--border-light)' }}>
+                  <svg className="success-checkmark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52" style={{ margin: '0 auto 10px', width: '64px', height: '64px' }}>
+                    <circle className="success-checkmark__circle" cx="26" cy="26" r="25" fill="none"/>
+                    <path className="success-checkmark__check" fill="none" d="M14.1 27.2l7.1 7.2 16.7-16.8"/>
+                  </svg>
+                  <h2 style={{ fontSize: '1.28rem', fontWeight: 800, color: lastCompletedSale?.isCredit ? 'var(--pos-credit-text)' : 'var(--accent-success)', margin: 0 }}>
+                    {lastCompletedSale?.isCredit ? 'Venta a Crédito Registrada' : 'Venta Completada'}
+                  </h2>
+                </div>
+
                 {lastCompletedSale?.isCredit && (
-                  <div style={{ background: 'rgba(217, 119, 6, 0.1)', padding: '14px 16px', borderRadius: '12px', border: '1px solid #D97706', margin: '12px 0', width: '100%', fontSize: '0.88rem' }}>
-                    <div className="flex-between" style={{ marginBottom: '4px' }}>
-                      <span style={{ color: 'var(--text-secondary)' }}>Cliente:</span>
-                      <strong>{lastCompletedSale.client}</strong>
+                  <div style={{ padding: '12px 20px', borderBottom: '1px solid var(--border-light)', fontSize: '0.85rem', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <div className="flex-between">
+                      <span style={{ color: 'var(--text-secondary)' }}>Cliente</span>
+                      <strong style={{ color: 'var(--text-primary)' }}>{lastCompletedSale.client}</strong>
                     </div>
-                    <div className="flex-between" style={{ marginBottom: '4px' }}>
-                      <span style={{ color: 'var(--text-secondary)' }}>Abono inicial:</span>
-                      <strong style={{ color: 'var(--accent-success)' }}>{currency}{(Number(lastCompletedSale.amountPaid) || 0).toFixed(2)}</strong>
+                    <div className="flex-between">
+                      <span style={{ color: 'var(--text-secondary)' }}>Abono inicial</span>
+                      <strong className="pos-num" style={{ color: 'var(--accent-success)' }}>{currency}{(Number(lastCompletedSale.amountPaid) || 0).toFixed(2)}</strong>
                     </div>
-                    <div className="flex-between" style={{ marginBottom: '4px' }}>
-                      <span style={{ color: 'var(--text-secondary)' }}>Saldo pendiente:</span>
-                      <strong style={{ color: '#B45309', fontSize: '1.05rem' }}>{currency}{(Number(lastCompletedSale.balanceDue) || 0).toFixed(2)}</strong>
+                    <div className="flex-between">
+                      <span style={{ color: 'var(--text-secondary)' }}>Saldo pendiente</span>
+                      <strong className="pos-num" style={{ color: 'var(--pos-credit-text)', fontSize: '0.98rem' }}>{currency}{(Number(lastCompletedSale.balanceDue) || 0).toFixed(2)}</strong>
                     </div>
                     {lastCompletedSale.dueDate && (
                       <div className="flex-between">
-                        <span style={{ color: 'var(--text-secondary)' }}>Fecha límite:</span>
-                        <strong>{lastCompletedSale.dueDate}</strong>
+                        <span style={{ color: 'var(--text-secondary)' }}>Vencimiento</span>
+                        <strong className="pos-num" style={{ color: 'var(--text-primary)' }}>{lastCompletedSale.dueDate}</strong>
                       </div>
                     )}
                   </div>
                 )}
+
                 {quickCash && quickCash > total && (
-                  <div style={{ background: 'rgba(16, 185, 129, 0.1)', padding: '16px', borderRadius: '12px', border: '1px solid var(--accent-success)', margin: '16px 0', width: '100%' }}>
-                    <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)', marginBottom: '4px', textAlign: 'center' }}>Vuelto a entregar:</p>
-                    <p style={{ fontSize: '2rem', fontWeight: 800, color: 'var(--accent-success)', textAlign: 'center', margin: 0 }}>
+                  <div style={{ padding: '12px 20px', borderBottom: '1px solid var(--border-light)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: '0.88rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Cambio</span>
+                    <span className="pos-num" style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--accent-success)' }}>
                       {currency}{(quickCash - total).toFixed(2)}
-                    </p>
+                    </span>
                   </div>
                 )}
-                <div style={{ marginTop: '16px', width: '100%' }}>
-                  <button className="btn btn-outline" onClick={handlePrintTicket} style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px', padding: '16px', width: '100%' }}>
-                    <Printer size={20} /> Imprimir Recibo
+
+                <div style={{ padding: '14px 20px', display: 'flex', flexDirection: 'column', gap: '8px', background: 'var(--pos-strip-bg)' }}>
+                  <button type="button" className="btn btn-outline" onClick={handlePrintTicket} style={{ width: '100%', height: '40px' }}>
+                    <Printer size={16} /> Imprimir Recibo
+                  </button>
+                  <button type="button" className="btn btn-primary" onClick={finishSale} style={{ width: '100%', height: '42px', fontSize: '0.95rem', fontWeight: 800 }}>
+                    Nueva Venta (Enter)
                   </button>
                 </div>
-                <button className="btn btn-primary" onClick={finishSale} style={{ width: '100%', padding: '16px', marginTop: '16px', fontSize: '1.1rem' }}>
-                  Nueva Venta (Enter)
-                </button>
               </>
             )}
           </div>

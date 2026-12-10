@@ -1,15 +1,19 @@
+mod db;
+
+use db::{sanitize_collection_name, SqliteStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
 use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::io::Write;
+use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -27,11 +31,14 @@ struct VoiceAiState {
     child: Mutex<Option<Child>>,
 }
 
+struct DbState {
+    store: Arc<SqliteStore>,
+}
+
 struct LanServerState {
     running: Arc<AtomicBool>,
     port: Mutex<u16>,
-    file_lock: Arc<Mutex<()>>,
-    version: Arc<AtomicU64>,
+    server: Mutex<Option<Arc<Server>>>,
 }
 
 #[derive(Serialize)]
@@ -67,6 +74,7 @@ struct DataPathsInfo {
     backups_dir: String,
     excel_dir: String,
     pdf_dir: String,
+    db_file: String,
     lan_ips: Vec<String>,
     host_name: String,
 }
@@ -85,6 +93,36 @@ struct LanServerStatus {
 struct LanHttpResponse {
     status: u16,
     body: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DbUpsertResult {
+    id: String,
+    version: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DbMergeResult {
+    inserted: usize,
+    version: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DbStockAdjustResult {
+    stock: f64,
+    version: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DbInfoResult {
+    db_path: String,
+    size_bytes: u64,
+    version: u64,
+    counts: serde_json::Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -129,18 +167,6 @@ fn ensure_data_subfolders() -> Result<PathBuf, String> {
     Ok(root)
 }
 
-fn sanitize_name(raw: &str) -> String {
-    let clean: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    if clean.is_empty() {
-        "datos".into()
-    } else {
-        clean
-    }
-}
-
 fn sanitize_filename(raw: &str) -> String {
     let clean: String = raw
         .chars()
@@ -157,7 +183,7 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
-/// Escritura atómica resistente a apagones: escribe .tmp, hace fsync al disco y reemplaza.
+/// Escritura atómica resistente a apagones para exportaciones (Excel, PDF, Respaldos JSON).
 fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Error creando carpeta: {}", e))?;
@@ -177,8 +203,7 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("Error escribiendo archivo temporal: {}", e))?;
         let _ = f.sync_all();
     }
-    if let Err(_) = fs::rename(&tmp_path, target) {
-        // Fallback por si Windows tenía un handle de lectura abierto brevemente
+    if fs::rename(&tmp_path, target).is_err() {
         fs::copy(&tmp_path, target)
             .map_err(|e| format!("Error finalizando escritura en disco: {}", e))?;
         let _ = fs::remove_file(&tmp_path);
@@ -282,334 +307,256 @@ fn kill_managed_engine(state: &VoiceAiState) {
 }
 
 // ============================================================================
-// SERVIDOR HTTP LAN INTEGRADO (PC PRINCIPAL)
+// SERVIDOR HTTP/1.1 LAN REAL CON tiny_http + SQLITE WAL (PC PRINCIPAL)
 // ============================================================================
 
-fn read_json_array_unlocked(col_path: &Path) -> Vec<Value> {
-    match fs::read_to_string(col_path) {
-        Ok(raw) => serde_json::from_str::<Vec<Value>>(&raw).unwrap_or_default(),
-        Err(_) => Vec::new(),
-    }
-}
-
-fn extract_item_id(col: &str, item: &Value) -> Option<String> {
-    let keys: [&str; 2] = if col == "sales" {
-        ["docId", "id"]
-    } else {
-        ["id", "docId"]
-    };
-    for k in keys {
-        if let Some(v) = item.get(k) {
-            if let Some(s) = v.as_str() {
-                if !s.is_empty() {
-                    return Some(s.to_string());
-                }
-            } else if v.is_number() {
-                return Some(v.to_string());
-            }
+fn build_json_response(status: u16, body: String) -> Response<std::io::Cursor<Vec<u8>>> {
+    let mut resp = Response::from_string(body).with_status_code(StatusCode(status));
+    for (k, v) in [
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Access-Control-Allow-Origin", "*"),
+        (
+            "Access-Control-Allow-Methods",
+            "GET, POST, PUT, DELETE, OPTIONS",
+        ),
+        ("Access-Control-Allow-Headers", "Content-Type"),
+    ] {
+        if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            resp.add_header(h);
         }
     }
-    None
+    resp
 }
 
-fn send_http_response(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
-    let resp = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        status,
-        reason,
-        body.as_bytes().len(),
-        body
-    );
-    let _ = stream.write_all(resp.as_bytes());
-    let _ = stream.flush();
-}
-
-fn handle_lan_connection(
-    mut stream: TcpStream,
+fn handle_lan_request(
+    mut request: tiny_http::Request,
     port: u16,
-    file_lock: Arc<Mutex<()>>,
-    version: Arc<AtomicU64>,
+    store: Arc<SqliteStore>,
     app_handle: AppHandle,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
+    let method = request.method().clone();
+    let full_url = request.url().to_string();
+    let path = full_url.split('?').next().unwrap_or("/");
 
-    let mut raw: Vec<u8> = Vec::with_capacity(4096);
-    let mut buf = [0u8; 4096];
-    let header_end: usize;
-
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => return,
-            Ok(n) => {
-                raw.extend_from_slice(&buf[..n]);
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = pos + 4;
-                    break;
-                }
-                if raw.len() > 65536 {
-                    send_http_response(&mut stream, 431, "Header Too Large", r#"{"error":"header_too_large"}"#);
-                    return;
-                }
-            }
-            Err(_) => return,
-        }
-    }
-
-    let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
-    let mut lines = header_str.lines();
-    let request_line = match lines.next() {
-        Some(l) => l,
-        None => return,
-    };
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_uppercase();
-    let full_path = parts.next().unwrap_or("/");
-    let path = full_path.split('?').next().unwrap_or("/");
-
-    if method == "OPTIONS" {
-        send_http_response(&mut stream, 200, "OK", "{}");
+    if method == Method::Options {
+        let _ = request.respond(build_json_response(200, "{}".into()));
         return;
     }
 
-    let mut content_length: usize = 0;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().unwrap_or(0);
-            }
-        }
-    }
-
-    if content_length > MAX_LAN_BODY_BYTES {
-        send_http_response(&mut stream, 413, "Payload Too Large", r#"{"error":"payload_too_large"}"#);
-        return;
-    }
-
-    while raw.len() < header_end + content_length {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => raw.extend_from_slice(&buf[..n]),
-            Err(_) => break,
-        }
-    }
-
-    let body_bytes = if raw.len() >= header_end + content_length {
-        &raw[header_end..header_end + content_length]
-    } else {
-        &raw[header_end..]
-    };
-    let body_str = String::from_utf8_lossy(body_bytes).to_string();
-
-    if path == "/api/ping" && method == "GET" {
-        let json = serde_json::json!({
+    if path == "/api/ping" && method == Method::Get {
+        let payload = serde_json::json!({
             "ok": true,
             "app": "SchopyPOS",
+            "engine": "sqlite-wal",
             "role": "principal",
             "hostName": get_host_name(),
             "port": port,
-            "version": version.load(Ordering::SeqCst),
+            "version": store.version(),
             "lanIps": detect_lan_ips()
         })
         .to_string();
-        send_http_response(&mut stream, 200, "OK", &json);
+        let _ = request.respond(build_json_response(200, payload));
         return;
     }
 
-    if path == "/api/version" && method == "GET" {
-        let json = serde_json::json!({
-            "version": version.load(Ordering::SeqCst)
-        })
-        .to_string();
-        send_http_response(&mut stream, 200, "OK", &json);
+    if path == "/api/version" && method == Method::Get {
+        let payload = serde_json::json!({ "version": store.version() }).to_string();
+        let _ = request.respond(build_json_response(200, payload));
         return;
     }
 
-    let root = match ensure_data_subfolders() {
-        Ok(r) => r,
-        Err(e) => {
-            send_http_response(&mut stream, 500, "Internal Server Error", &serde_json::json!({ "error": e }).to_string());
+    if path == "/api/snapshot" && method == Method::Get {
+        match store.snapshot_all() {
+            Ok(map) => {
+                let _ = request.respond(build_json_response(200, Value::Object(map).to_string()));
+            }
+            Err(e) => {
+                let _ = request.respond(build_json_response(
+                    500,
+                    serde_json::json!({ "error": e }).to_string(),
+                ));
+            }
+        }
+        return;
+    }
+
+    // Leer cuerpo HTTP con límite de seguridad
+    if let Some(len) = request.body_length() {
+        if len > MAX_LAN_BODY_BYTES {
+            let _ = request.respond(build_json_response(
+                413,
+                r#"{"error":"payload_too_large"}"#.into(),
+            ));
             return;
         }
-    };
-    let datos_dir = root.join("Datos");
+    }
 
-    if path == "/api/snapshot" && method == "GET" {
-        let _guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let cols = [
-            "inventory",
-            "customers",
-            "sales",
-            "mechanics",
-            "staff",
-            "suppliers",
-            "receivings",
-        ];
-        let mut map = serde_json::Map::new();
-        for c in cols {
-            let items = read_json_array_unlocked(&datos_dir.join(format!("{}.json", c)));
-            map.insert(c.to_string(), Value::Array(items));
+    let mut body_str = String::new();
+    if matches!(method, Method::Post | Method::Put) {
+        if request.as_reader().read_to_string(&mut body_str).is_err() {
+            let _ = request.respond(build_json_response(400, r#"{"error":"read_error"}"#.into()));
+            return;
         }
-        let payload = Value::Object(map).to_string();
-        send_http_response(&mut stream, 200, "OK", &payload);
-        return;
+        if body_str.len() > MAX_LAN_BODY_BYTES {
+            let _ = request.respond(build_json_response(
+                413,
+                r#"{"error":"payload_too_large"}"#.into(),
+            ));
+            return;
+        }
     }
 
     if let Some(rest) = path.strip_prefix("/api/collections/") {
         let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
         if segs.is_empty() {
-            send_http_response(&mut stream, 400, "Bad Request", r#"{"error":"missing_collection"}"#);
+            let _ = request.respond(build_json_response(
+                400,
+                r#"{"error":"missing_collection"}"#.into(),
+            ));
             return;
         }
-        let col_name = sanitize_name(segs[0]);
-        let col_path = datos_dir.join(format!("{}.json", col_name));
+        let col_name = sanitize_collection_name(segs[0]);
 
         // GET /api/collections/:name
-        if segs.len() == 1 && method == "GET" {
-            let _guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let content = fs::read_to_string(&col_path).unwrap_or_else(|_| "[]".to_string());
-            send_http_response(&mut stream, 200, "OK", &content);
+        if segs.len() == 1 && method == Method::Get {
+            match store.list_collection(&col_name) {
+                Ok(items) => {
+                    let json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+                    let _ = request.respond(build_json_response(200, json));
+                }
+                Err(e) => {
+                    let _ = request.respond(build_json_response(
+                        500,
+                        serde_json::json!({ "error": e }).to_string(),
+                    ));
+                }
+            }
             return;
         }
 
         // PUT /api/collections/:name
-        if segs.len() == 1 && method == "PUT" {
-            if serde_json::from_str::<Vec<Value>>(&body_str).is_err() {
-                send_http_response(&mut stream, 400, "Bad Request", r#"{"error":"invalid_json_array"}"#);
-                return;
-            }
-            let _guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
-            match atomic_write_bytes(&col_path, body_str.as_bytes()) {
-                Ok(_) => {
-                    version.fetch_add(1, Ordering::SeqCst);
-                    let _ = app_handle.emit("lan-data-changed", col_name.clone());
-                    send_http_response(&mut stream, 200, "OK", r#"{"ok":true}"#);
+        if segs.len() == 1 && method == Method::Put {
+            match serde_json::from_str::<Vec<Value>>(&body_str) {
+                Ok(items) => match store.replace_collection(&col_name, &items) {
+                    Ok(ver) => {
+                        let _ = app_handle.emit("lan-data-changed", col_name.clone());
+                        let _ = request.respond(build_json_response(
+                            200,
+                            serde_json::json!({ "ok": true, "version": ver }).to_string(),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = request.respond(build_json_response(
+                            500,
+                            serde_json::json!({ "error": e }).to_string(),
+                        ));
+                    }
+                },
+                Err(_) => {
+                    let _ = request.respond(build_json_response(
+                        400,
+                        r#"{"error":"invalid_json_array"}"#.into(),
+                    ));
                 }
-                Err(e) => send_http_response(&mut stream, 500, "Internal Server Error", &serde_json::json!({ "error": e }).to_string()),
             }
             return;
         }
 
         // POST /api/collections/:name/upsert
-        if segs.len() == 2 && segs[1] == "upsert" && method == "POST" {
-            let incoming: Value = match serde_json::from_str(&body_str) {
-                Ok(v) => v,
-                Err(_) => {
-                    send_http_response(&mut stream, 400, "Bad Request", r#"{"error":"invalid_json"}"#);
-                    return;
-                }
-            };
-            let incoming_id = match extract_item_id(&col_name, &incoming) {
-                Some(id) => id,
-                None => {
-                    send_http_response(&mut stream, 400, "Bad Request", r#"{"error":"missing_id"}"#);
-                    return;
-                }
-            };
-
-            let _guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut list = read_json_array_unlocked(&col_path);
-            let mut updated = false;
-            for existing in list.iter_mut() {
-                if extract_item_id(&col_name, existing).as_deref() == Some(incoming_id.as_str()) {
-                    if let (Some(dest), Some(src)) = (existing.as_object_mut(), incoming.as_object()) {
-                        for (k, v) in src {
-                            dest.insert(k.clone(), v.clone());
-                        }
-                    } else {
-                        *existing = incoming.clone();
+        if segs.len() == 2 && segs[1] == "upsert" && method == Method::Post {
+            match serde_json::from_str::<Value>(&body_str) {
+                Ok(incoming) => match store.upsert_record(&col_name, &incoming) {
+                    Ok((id, ver)) => {
+                        let _ = app_handle.emit("lan-data-changed", col_name.clone());
+                        let _ = request.respond(build_json_response(
+                            200,
+                            serde_json::json!({ "ok": true, "id": id, "version": ver }).to_string(),
+                        ));
                     }
-                    updated = true;
-                    break;
+                    Err(e) => {
+                        let _ = request.respond(build_json_response(
+                            400,
+                            serde_json::json!({ "error": e }).to_string(),
+                        ));
+                    }
+                },
+                Err(_) => {
+                    let _ = request.respond(build_json_response(
+                        400,
+                        r#"{"error":"invalid_json"}"#.into(),
+                    ));
                 }
-            }
-            if !updated {
-                if col_name == "sales" {
-                    list.insert(0, incoming);
-                } else {
-                    list.push(incoming);
-                }
-            }
-            let serialized = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-            match atomic_write_bytes(&col_path, serialized.as_bytes()) {
-                Ok(_) => {
-                    version.fetch_add(1, Ordering::SeqCst);
-                    let _ = app_handle.emit("lan-data-changed", col_name.clone());
-                    send_http_response(&mut stream, 200, "OK", &serde_json::json!({ "ok": true, "id": incoming_id }).to_string());
-                }
-                Err(e) => send_http_response(&mut stream, 500, "Internal Server Error", &serde_json::json!({ "error": e }).to_string()),
             }
             return;
         }
 
         // POST /api/collections/:name/adjust-stock
-        if segs.len() == 2 && segs[1] == "adjust-stock" && method == "POST" {
-            let req: StockAdjustPayload = match serde_json::from_str(&body_str) {
-                Ok(v) => v,
-                Err(_) => {
-                    send_http_response(&mut stream, 400, "Bad Request", r#"{"error":"invalid_payload"}"#);
-                    return;
-                }
-            };
-            let _guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut list = read_json_array_unlocked(&col_path);
-            let mut next_stock = 0.0;
-            for item in list.iter_mut() {
-                if extract_item_id(&col_name, item).as_deref() == Some(req.id.as_str()) {
-                    let curr = item
-                        .get("stock")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0);
-                    next_stock = curr + req.delta;
-                    if let Some(obj) = item.as_object_mut() {
-                        obj.insert("stock".into(), serde_json::json!(next_stock));
+        if segs.len() == 2 && segs[1] == "adjust-stock" && method == Method::Post {
+            match serde_json::from_str::<StockAdjustPayload>(&body_str) {
+                Ok(req) => match store.adjust_inventory_stock(&req.id, req.delta) {
+                    Ok((next_stock, ver)) => {
+                        let _ = app_handle.emit("lan-data-changed", "inventory".to_string());
+                        let _ = request.respond(build_json_response(
+                            200,
+                            serde_json::json!({
+                                "ok": true,
+                                "id": req.id,
+                                "stock": next_stock,
+                                "version": ver
+                            })
+                            .to_string(),
+                        ));
                     }
-                    break;
+                    Err(e) => {
+                        let _ = request.respond(build_json_response(
+                            500,
+                            serde_json::json!({ "error": e }).to_string(),
+                        ));
+                    }
+                },
+                Err(_) => {
+                    let _ = request.respond(build_json_response(
+                        400,
+                        r#"{"error":"invalid_payload"}"#.into(),
+                    ));
                 }
-            }
-            let serialized = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-            match atomic_write_bytes(&col_path, serialized.as_bytes()) {
-                Ok(_) => {
-                    version.fetch_add(1, Ordering::SeqCst);
-                    let _ = app_handle.emit("lan-data-changed", col_name.clone());
-                    send_http_response(&mut stream, 200, "OK", &serde_json::json!({ "ok": true, "id": req.id, "stock": next_stock }).to_string());
-                }
-                Err(e) => send_http_response(&mut stream, 500, "Internal Server Error", &serde_json::json!({ "error": e }).to_string()),
             }
             return;
         }
 
         // DELETE /api/collections/:name/:id
-        if segs.len() == 2 && method == "DELETE" {
-            let target_id = segs[1];
-            let _guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let list = read_json_array_unlocked(&col_path);
-            let filtered: Vec<Value> = list
-                .into_iter()
-                .filter(|item| extract_item_id(&col_name, item).as_deref() != Some(target_id))
-                .collect();
-            let serialized = serde_json::to_string(&filtered).unwrap_or_else(|_| "[]".into());
-            match atomic_write_bytes(&col_path, serialized.as_bytes()) {
-                Ok(_) => {
-                    version.fetch_add(1, Ordering::SeqCst);
+        if segs.len() == 2 && method == Method::Delete {
+            let decoded_id = urlencoding::decode(segs[1])
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| segs[1].to_string());
+            match store.delete_record(&col_name, &decoded_id) {
+                Ok(ver) => {
                     let _ = app_handle.emit("lan-data-changed", col_name.clone());
-                    send_http_response(&mut stream, 200, "OK", r#"{"ok":true}"#);
+                    let _ = request.respond(build_json_response(
+                        200,
+                        serde_json::json!({ "ok": true, "version": ver }).to_string(),
+                    ));
                 }
-                Err(e) => send_http_response(&mut stream, 500, "Internal Server Error", &serde_json::json!({ "error": e }).to_string()),
+                Err(e) => {
+                    let _ = request.respond(build_json_response(
+                        500,
+                        serde_json::json!({ "error": e }).to_string(),
+                    ));
+                }
             }
             return;
         }
     }
 
-    send_http_response(&mut stream, 404, "Not Found", r#"{"error":"not_found"}"#);
+    let _ = request.respond(build_json_response(404, r#"{"error":"not_found"}"#.into()));
 }
 
 // ============================================================================
-// COMANDOS TAURI — ARCHIVOS VISIBLES EN DISCO Y RED LAN
+// COMANDOS TAURI — BASE DE DATOS SQLITE WAL, EXPORTACIONES Y RED LAN
 // ============================================================================
 
 #[tauri::command]
-fn get_data_paths() -> Result<DataPathsInfo, String> {
+fn get_data_paths(db_state: State<'_, DbState>) -> Result<DataPathsInfo, String> {
     let root = ensure_data_subfolders()?;
     Ok(DataPathsInfo {
         root_dir: root.to_string_lossy().to_string(),
@@ -617,41 +564,110 @@ fn get_data_paths() -> Result<DataPathsInfo, String> {
         backups_dir: root.join("Respaldos").to_string_lossy().to_string(),
         excel_dir: root.join("Reportes_Excel").to_string_lossy().to_string(),
         pdf_dir: root.join("Reportes_PDF").to_string_lossy().to_string(),
+        db_file: db_state.store.db_path().to_string_lossy().to_string(),
         lan_ips: detect_lan_ips(),
         host_name: get_host_name(),
     })
 }
 
 #[tauri::command]
+fn db_list_records(collection: String, db_state: State<'_, DbState>) -> Result<Vec<Value>, String> {
+    db_state.store.list_collection(&collection)
+}
+
+#[tauri::command]
+fn db_upsert_record(
+    collection: String,
+    item: Value,
+    db_state: State<'_, DbState>,
+) -> Result<DbUpsertResult, String> {
+    let (id, version) = db_state.store.upsert_record(&collection, &item)?;
+    Ok(DbUpsertResult { id, version })
+}
+
+#[tauri::command]
+fn db_merge_records(
+    collection: String,
+    items: Vec<Value>,
+    db_state: State<'_, DbState>,
+) -> Result<DbMergeResult, String> {
+    let (inserted, version) = db_state.store.merge_records(&collection, &items)?;
+    Ok(DbMergeResult { inserted, version })
+}
+
+#[tauri::command]
+fn db_replace_collection(
+    collection: String,
+    items: Vec<Value>,
+    db_state: State<'_, DbState>,
+) -> Result<u64, String> {
+    db_state.store.replace_collection(&collection, &items)
+}
+
+#[tauri::command]
+fn db_delete_record(
+    collection: String,
+    id: String,
+    db_state: State<'_, DbState>,
+) -> Result<u64, String> {
+    db_state.store.delete_record(&collection, &id)
+}
+
+#[tauri::command]
+fn db_adjust_stock(
+    id: String,
+    delta: f64,
+    db_state: State<'_, DbState>,
+) -> Result<DbStockAdjustResult, String> {
+    let (stock, version) = db_state.store.adjust_inventory_stock(&id, delta)?;
+    Ok(DbStockAdjustResult { stock, version })
+}
+
+#[tauri::command]
+fn db_get_meta(key: String, db_state: State<'_, DbState>) -> Result<Option<String>, String> {
+    db_state.store.get_meta(&key)
+}
+
+#[tauri::command]
+fn db_set_meta(key: String, value: String, db_state: State<'_, DbState>) -> Result<(), String> {
+    db_state.store.set_meta(&key, &value)
+}
+
+#[tauri::command]
+fn db_get_info(db_state: State<'_, DbState>) -> Result<DbInfoResult, String> {
+    let path = db_state.store.db_path();
+    let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let counts = db_state.store.collection_counts()?;
+    Ok(DbInfoResult {
+        db_path: path.to_string_lossy().to_string(),
+        size_bytes,
+        version: db_state.store.version(),
+        counts,
+    })
+}
+
+/// Compatibilidad hacia atrás: redirige lecturas/escrituras de colecciones directamente a SQLite WAL.
+#[tauri::command]
 fn write_collection_file(
     collection: String,
     json_content: String,
-    lan_state: State<'_, LanServerState>,
+    db_state: State<'_, DbState>,
 ) -> Result<String, String> {
-    let root = ensure_data_subfolders()?;
-    let safe_col = sanitize_name(&collection);
-    let target = root.join("Datos").join(format!("{}.json", safe_col));
-    let _guard = lan_state.file_lock.lock().unwrap_or_else(|e| e.into_inner());
-    atomic_write_bytes(&target, json_content.as_bytes())?;
-    lan_state.version.fetch_add(1, Ordering::SeqCst);
-    Ok(target.to_string_lossy().to_string())
+    let items: Vec<Value> = serde_json::from_str(&json_content)
+        .map_err(|e| format!("JSON de colección inválido: {}", e))?;
+    db_state.store.replace_collection(&collection, &items)?;
+    Ok(db_state.store.db_path().to_string_lossy().to_string())
 }
 
 #[tauri::command]
 fn read_collection_file(
     collection: String,
-    lan_state: State<'_, LanServerState>,
+    db_state: State<'_, DbState>,
 ) -> Result<Option<String>, String> {
-    let root = ensure_data_subfolders()?;
-    let safe_col = sanitize_name(&collection);
-    let target = root.join("Datos").join(format!("{}.json", safe_col));
-    let _guard = lan_state.file_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if !target.exists() {
-        return Ok(None);
-    }
-    let content = fs::read_to_string(&target)
-        .map_err(|e| format!("Error leyendo {}: {}", safe_col, e))?;
-    Ok(Some(content))
+    let items = db_state.store.list_collection(&collection)?;
+    let raw = serde_json::to_string(&items)
+        .map_err(|e| format!("Error serializando colección {}: {}", collection, e))?;
+    Ok(Some(raw))
 }
 
 #[tauri::command]
@@ -729,6 +745,7 @@ fn start_lan_server(
     app: AppHandle,
     port: Option<u16>,
     lan_state: State<'_, LanServerState>,
+    db_state: State<'_, DbState>,
 ) -> Result<LanServerStatus, String> {
     let _ = ensure_data_subfolders()?;
     let target_port = port.unwrap_or(DEFAULT_LAN_PORT);
@@ -747,37 +764,31 @@ fn start_lan_server(
         });
     }
 
-    let listener = TcpListener::bind(("0.0.0.0", target_port))
-        .map_err(|e| format!("No se pudo iniciar servidor LAN en puerto {}: {}", target_port, e))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("Error configurando socket LAN: {}", e))?;
+    let bind_addr = format!("0.0.0.0:{}", target_port);
+    let server = Arc::new(
+        Server::http(&bind_addr)
+            .map_err(|e| format!("No se pudo iniciar servidor LAN en puerto {}: {}", target_port, e))?,
+    );
 
     lan_state.running.store(true, Ordering::SeqCst);
     *lan_state.port.lock().unwrap_or_else(|e| e.into_inner()) = target_port;
+    *lan_state.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&server));
 
     let running_flag = Arc::clone(&lan_state.running);
-    let file_lock = Arc::clone(&lan_state.file_lock);
-    let version_counter = Arc::clone(&lan_state.version);
+    let store = Arc::clone(&db_state.store);
 
     std::thread::spawn(move || {
         while running_flag.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((stream, _addr)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let lock_clone = Arc::clone(&file_lock);
-                    let ver_clone = Arc::clone(&version_counter);
+            match server.recv_timeout(Duration::from_millis(250)) {
+                Ok(Some(request)) => {
+                    let store_clone = Arc::clone(&store);
                     let app_clone = app.clone();
                     std::thread::spawn(move || {
-                        handle_lan_connection(stream, target_port, lock_clone, ver_clone, app_clone);
+                        handle_lan_request(request, target_port, store_clone, app_clone);
                     });
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(60));
-                }
-                Err(_) => {
-                    std::thread::sleep(Duration::from_millis(120));
-                }
+                Ok(None) => continue,
+                Err(_) => break,
             }
         }
     });
@@ -798,6 +809,11 @@ fn start_lan_server(
 #[tauri::command]
 fn stop_lan_server(lan_state: State<'_, LanServerState>) -> Result<String, String> {
     lan_state.running.store(false, Ordering::SeqCst);
+    if let Ok(mut guard) = lan_state.server.lock() {
+        if let Some(srv) = guard.take() {
+            srv.unblock();
+        }
+    }
     Ok("Servidor LAN detenido.".into())
 }
 
@@ -817,6 +833,7 @@ fn get_lan_server_status(lan_state: State<'_, LanServerState>) -> LanServerStatu
     }
 }
 
+/// Cliente HTTP/1.1 real con `ureq` (timeouts reales, chunked encoding, manejo completo de status).
 #[tauri::command]
 async fn lan_http_request(
     method: String,
@@ -824,63 +841,45 @@ async fn lan_http_request(
     body: Option<String>,
 ) -> Result<LanHttpResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let stripped = url
-            .trim()
-            .strip_prefix("http://")
-            .ok_or_else(|| "URL LAN debe comenzar con http://".to_string())?;
-        let (host_port, path) = match stripped.find('/') {
-            Some(idx) => (&stripped[..idx], &stripped[idx..]),
-            None => (stripped, "/"),
+        let trimmed_url = url.trim().to_string();
+        if !trimmed_url.starts_with("http://") {
+            return Err("URL LAN debe comenzar con http://".to_string());
+        }
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(Duration::from_secs(12))
+            .timeout_write(Duration::from_secs(12))
+            .build();
+
+        let method_upper = method.to_uppercase();
+        let req = agent
+            .request(&method_upper, &trimmed_url)
+            .set("Content-Type", "application/json; charset=utf-8");
+
+        let outcome = if let Some(payload) = body {
+            req.send_string(&payload)
+        } else {
+            req.call()
         };
 
-        let addr: SocketAddr = host_port
-            .to_socket_addrs()
-            .map_err(|e| format!("Dirección LAN inválida ({}): {}", host_port, e))?
-            .next()
-            .ok_or_else(|| format!("No se pudo resolver dirección LAN {}", host_port))?;
-
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-            .map_err(|e| format!("Sin conexión con la PC Principal ({}): {}", host_port, e))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
-
-        let body_str = body.unwrap_or_default();
-        let req = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            method.to_uppercase(),
-            path,
-            host_port,
-            body_str.as_bytes().len(),
-            body_str
-        );
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|e| format!("Error enviando solicitud LAN: {}", e))?;
-        let _ = stream.flush();
-
-        let mut resp_bytes = Vec::new();
-        stream
-            .read_to_end(&mut resp_bytes)
-            .map_err(|e| format!("Error leyendo respuesta LAN: {}", e))?;
-
-        let sep = resp_bytes
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| "Respuesta HTTP inválida desde la PC Principal".to_string())?;
-
-        let headers_txt = String::from_utf8_lossy(&resp_bytes[..sep]);
-        let status: u16 = headers_txt
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(500);
-        let resp_body = String::from_utf8_lossy(&resp_bytes[sep + 4..]).to_string();
-
-        Ok(LanHttpResponse {
-            status,
-            body: resp_body,
-        })
+        match outcome {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.into_string().unwrap_or_default();
+                Ok(LanHttpResponse { status, body: text })
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                Ok(LanHttpResponse {
+                    status: code,
+                    body: text,
+                })
+            }
+            Err(ureq::Error::Transport(t)) => {
+                Err(format!("Sin conexión con la PC Principal LAN: {}", t))
+            }
+        }
     })
     .await
     .map_err(|e| format!("Error interno LAN: {}", e))?
@@ -934,7 +933,7 @@ fn get_voice_ai_status(state: State<'_, VoiceAiState>) -> VoiceAiStatus {
     VoiceAiStatus {
         installed: model_valid && engine_ready,
         running,
-        model_name: "Qwen 2.5 · 1.5B (Optimizado 8GB RAM)".into(),
+        model_name: "Qwen 2.5 - 1.5B (Optimizado 8GB RAM)".into(),
         model_size_mb,
         engine_ready,
     }
@@ -996,7 +995,7 @@ async fn install_voice_ai_model(app: AppHandle) -> Result<String, String> {
             .unwrap_or(0);
 
         if existing_mb < 900 {
-            emit_progress("Descargando Qwen 2.5 1.5B (986 MB · optimizado 8GB RAM)...", 35);
+            emit_progress("Descargando Qwen 2.5 1.5B (986 MB - optimizado 8GB RAM)...", 35);
             let mut curl = Command::new("curl.exe");
             curl.args(&[
                 "-L",
@@ -1041,7 +1040,7 @@ async fn install_voice_ai_model(app: AppHandle) -> Result<String, String> {
             }
         }
 
-        emit_progress("¡Asistente IA listo en esta PC!", 100);
+        emit_progress("Asistente IA listo en esta PC", 100);
         Ok("Modelo Qwen 2.5 1.5B instalado correctamente.".into())
     })
     .await
@@ -1168,18 +1167,23 @@ fn open_cash_drawer(printer_name: String) -> Result<String, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Crear carpeta visible Documentos\SchopyPOS desde el arranque del programa
-    let _ = ensure_data_subfolders();
+    let root = ensure_data_subfolders().unwrap_or_else(|_| get_schopy_root_dir());
+    let sqlite_store = Arc::new(
+        SqliteStore::open(&root.join("Datos"))
+            .expect("error opening local SQLite database in Documentos\\SchopyPOS\\Datos"),
+    );
 
     let app = tauri::Builder::default()
         .manage(VoiceAiState {
             child: Mutex::new(None),
         })
+        .manage(DbState {
+            store: Arc::clone(&sqlite_store),
+        })
         .manage(LanServerState {
             running: Arc::new(AtomicBool::new(false)),
             port: Mutex::new(DEFAULT_LAN_PORT),
-            file_lock: Arc::new(Mutex::new(())),
-            version: Arc::new(AtomicU64::new(1)),
+            server: Mutex::new(None),
         })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -1195,6 +1199,15 @@ pub fn run() {
             stop_voice_ai_engine,
             uninstall_voice_ai_model,
             get_data_paths,
+            db_list_records,
+            db_upsert_record,
+            db_merge_records,
+            db_replace_collection,
+            db_delete_record,
+            db_adjust_stock,
+            db_get_meta,
+            db_set_meta,
+            db_get_info,
             write_collection_file,
             read_collection_file,
             save_exported_file,
@@ -1215,6 +1228,14 @@ pub fn run() {
             }
             if let Some(lan) = app_handle.try_state::<LanServerState>() {
                 lan.running.store(false, Ordering::SeqCst);
+                if let Ok(mut guard) = lan.server.lock() {
+                    if let Some(srv) = guard.take() {
+                        srv.unblock();
+                    }
+                }
+            }
+            if let Some(db_state) = app_handle.try_state::<DbState>() {
+                db_state.store.checkpoint_wal();
             }
         }
     });

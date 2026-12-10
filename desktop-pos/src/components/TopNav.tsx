@@ -31,6 +31,10 @@ import {
   Server,
   Cloud,
   RefreshCw,
+  ClipboardList,
+  CreditCard,
+  Wrench,
+  PackagePlus,
 } from 'lucide-react';
 import { subscribeSyncStatus, SyncRuntimeState } from '../services/lanSync';
 import LanConfigModal from './settings/LanConfigModal';
@@ -372,14 +376,18 @@ const TopNav = ({ title = '' }: { title?: string }) => {
     case '/': currentTitle = t('title.dashboard'); CurrentIcon = LayoutDashboard; break;
     case '/pos': currentTitle = t('title.pos'); CurrentIcon = ShoppingCart; break;
     case '/voucher-pos': currentTitle = t('title.voucherPos'); CurrentIcon = FileText; break;
+    case '/quotes': currentTitle = 'Cotizaciones'; CurrentIcon = ClipboardList; break;
+    case '/credit-accounts': currentTitle = 'Cuentas por Cobrar'; CurrentIcon = CreditCard; break;
+    case '/mechanics-dashboard': currentTitle = t('title.mechanics'); CurrentIcon = Wrench; break;
     case '/sales-history': currentTitle = t('title.salesHistory'); CurrentIcon = History; break;
     case '/inventory': currentTitle = t('title.inventory'); CurrentIcon = Package; break;
-    case '/inventory-lookup': currentTitle = 'Consulta y Conteo'; CurrentIcon = Package; break;
+    case '/inventory-lookup': currentTitle = 'Consulta de Inventario'; CurrentIcon = Package; break;
     case '/audit': currentTitle = t('title.audit'); CurrentIcon = ShieldAlert; break;
     case '/repairs': currentTitle = t('title.repairs'); CurrentIcon = Smartphone; break;
     case '/settings': currentTitle = t('title.settings'); CurrentIcon = SettingsIcon; break;
     case '/customers': currentTitle = t('title.customers'); CurrentIcon = Users; break;
     case '/suppliers': currentTitle = t('title.suppliers'); CurrentIcon = Truck; break;
+    case '/receivings/new': currentTitle = 'Nueva Entrada de Mercancía'; CurrentIcon = PackagePlus; break;
     case '/receivings': currentTitle = t('title.receivings'); CurrentIcon = Truck; break;
     case '/cash-register': currentTitle = t('title.cash'); CurrentIcon = Wallet; break;
     case '/barcode-generator': currentTitle = t('title.barcodes'); CurrentIcon = Barcode; break;
@@ -399,12 +407,47 @@ const TopNav = ({ title = '' }: { title?: string }) => {
     voiceCtx?.interimTranscript ||
     (voiceCtx?.isProcessing ? 'Procesando...' : voiceCtx?.isListening ? 'Escuchando...' : voiceCtx?.lastReplyText);
 
+  const isPosFlush =
+    location.pathname === '/pos' ||
+    location.pathname === '/voucher-pos' ||
+    location.pathname === '/quotes' ||
+    location.pathname === '/sales-history' ||
+    location.pathname === '/credit-accounts' ||
+    location.pathname === '/cash-register' ||
+    location.pathname === '/inventory' ||
+    location.pathname === '/receivings/new' ||
+    location.pathname === '/mechanics-dashboard';
+
   return (
     <>
-    <header className="flex-between" style={{ marginBottom: '28px', gap: '16px', flexWrap: 'wrap' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-        <CurrentIcon size={24} color="var(--accent-primary)" />
-        <h1 style={{ fontSize: '1.5rem', fontWeight: 700, letterSpacing: '-0.02em' }}>{currentTitle}</h1>
+    <header
+      className="flex-between"
+      style={
+        isPosFlush
+          ? {
+              marginBottom: 0,
+              padding: '9px 18px',
+              borderBottom: '1px solid var(--border-medium)',
+              background: 'var(--pos-surface)',
+              gap: '12px',
+              flexWrap: 'wrap',
+              flexShrink: 0,
+            }
+          : { marginBottom: '28px', gap: '16px', flexWrap: 'wrap' }
+      }
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: isPosFlush ? '9px' : '12px', flexWrap: 'wrap' }}>
+        <CurrentIcon size={isPosFlush ? 20 : 24} color="var(--accent-primary)" />
+        <h1
+          style={{
+            fontSize: isPosFlush ? '1.12rem' : '1.5rem',
+            fontWeight: 700,
+            letterSpacing: '-0.02em',
+            lineHeight: 1.2,
+          }}
+        >
+          {currentTitle}
+        </h1>
         {isChristmas && <GoldenHolidayGreeting text={t('seasonal.greeting')} size="compact" />}
       </div>
 
@@ -415,8 +458,8 @@ const TopNav = ({ title = '' }: { title?: string }) => {
             display: 'flex',
             alignItems: 'center',
             gap: '10px',
-            padding: '7px 14px',
-            borderRadius: '999px',
+            padding: '6px 12px',
+            borderRadius: '6px',
             background: 'var(--accent-primary-light)',
             border: `1px solid ${voiceCtx.isListening ? 'var(--accent-danger)' : 'var(--accent-primary)'}`,
             maxWidth: '420px',
@@ -453,7 +496,7 @@ const TopNav = ({ title = '' }: { title?: string }) => {
         </div>
       )}
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: '14px', marginLeft: 'auto' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: isPosFlush ? '10px' : '14px', marginLeft: 'auto' }}>
         {/* Barra rápida de comandos IA / búsqueda */}
         <form
           data-ignore-pos-enter="true"
@@ -463,9 +506,9 @@ const TopNav = ({ title = '' }: { title?: string }) => {
             voiceCtx.sendTextCommand(aiCommandInput.trim());
             setAiCommandInput('');
           }}
-          style={{ position: 'relative', width: '270px' }}
+          style={{ position: 'relative', width: isPosFlush ? '230px' : '270px' }}
         >
-          <Search size={16} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+          <Search size={15} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
           <input
             type="text"
             value={aiCommandInput}
@@ -473,13 +516,19 @@ const TopNav = ({ title = '' }: { title?: string }) => {
             placeholder={voiceCtx?.isEnabled ? 'Pregunta, guía o comando IA...' : 'Buscar o escribir comando...'}
             style={{
               width: '100%',
-              padding: voiceCtx?.isEnabled ? '10px 38px 10px 36px' : '10px 12px 10px 36px',
-              borderRadius: '100px',
+              padding: isPosFlush
+                ? voiceCtx?.isEnabled
+                  ? '7px 36px 7px 34px'
+                  : '7px 12px 7px 34px'
+                : voiceCtx?.isEnabled
+                ? '10px 38px 10px 36px'
+                : '10px 12px 10px 36px',
+              borderRadius: isPosFlush ? '8px' : '100px',
               border: '1px solid var(--border-medium)',
-              background: 'var(--bg-card)',
+              background: isPosFlush ? 'var(--pos-input-bg)' : 'var(--bg-card)',
               color: 'var(--text-primary)',
               outline: 'none',
-              fontSize: '0.85rem',
+              fontSize: isPosFlush ? '0.82rem' : '0.85rem',
             }}
           />
           {voiceCtx && voiceCtx.isEnabled && (
@@ -517,41 +566,41 @@ const TopNav = ({ title = '' }: { title?: string }) => {
               onClick={() => setIsLanModalOpen(true)}
               title={
                 syncStatus.pendingWrites > 0
-                  ? `Guardando ${syncStatus.pendingWrites} cambio(s) en la nube y disco... Haz clic para ver Red LAN y Carpeta de Datos.`
+                  ? `Guardando ${syncStatus.pendingWrites} cambio(s) en la nube y disco. Haz clic para ver Red LAN y Carpeta de Datos.`
                   : syncStatus.role === 'principal'
-                  ? `PC Principal (Servidor LAN activo: ${syncStatus.lanUrls[0] || 'LAN'}) · Haz clic para ver IP o cambiar configuración`
+                  ? `PC Principal (Servidor LAN activo: ${syncStatus.lanUrls[0] || 'LAN'}). Haz clic para ver IP o cambiar configuración`
                   : syncStatus.role === 'secondary'
                   ? syncStatus.lanStatus === 'connected'
-                    ? `Conectado a PC Principal (${syncStatus.principalUrl}) · Haz clic para configurar Red LAN`
-                    : `Sin conexión con PC Principal (${syncStatus.principalUrl || 'sin IP'}) · Haz clic para reconectar`
-                  : `Datos protegidos en disco (${syncStatus.dataDir || 'Documentos\\SchopyPOS'}) y Firebase · Haz clic para configurar Red LAN / PC Principal`
+                    ? `Conectado a PC Principal (${syncStatus.principalUrl}). Haz clic para configurar Red LAN`
+                    : `Sin conexión con PC Principal (${syncStatus.principalUrl || 'sin IP'}). Haz clic para reconectar`
+                  : `Datos protegidos en disco (${syncStatus.dataDir || 'Documentos\\SchopyPOS'}) y Firebase. Haz clic para configurar Red LAN / PC Principal`
               }
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: '6px',
-                padding: '6px 11px',
-                borderRadius: '999px',
+                padding: '6px 10px',
+                borderRadius: '6px',
                 fontSize: '0.74rem',
-                fontWeight: 700,
+                fontWeight: 600,
                 whiteSpace: 'nowrap',
                 cursor: 'pointer',
                 border: '1px solid',
                 borderColor:
                   syncStatus.pendingWrites > 0
-                    ? 'rgba(245, 158, 11, 0.45)'
+                    ? 'var(--accent-warning)'
                     : syncStatus.role === 'secondary' && syncStatus.lanStatus === 'disconnected'
-                    ? 'rgba(239, 68, 68, 0.45)'
-                    : 'rgba(16, 185, 129, 0.35)',
+                    ? 'var(--accent-danger)'
+                    : 'var(--accent-success)',
                 background:
                   syncStatus.pendingWrites > 0
-                    ? 'rgba(245, 158, 11, 0.12)'
+                    ? 'var(--accent-warning-light)'
                     : syncStatus.role === 'secondary' && syncStatus.lanStatus === 'disconnected'
-                    ? 'rgba(239, 68, 68, 0.1)'
-                    : 'rgba(16, 185, 129, 0.1)',
+                    ? 'var(--accent-danger-light)'
+                    : 'var(--accent-success-light)',
                 color:
                   syncStatus.pendingWrites > 0
-                    ? '#D97706'
+                    ? 'var(--accent-warning)'
                     : syncStatus.role === 'secondary' && syncStatus.lanStatus === 'disconnected'
                     ? 'var(--accent-danger)'
                     : 'var(--accent-success)',
@@ -584,7 +633,7 @@ const TopNav = ({ title = '' }: { title?: string }) => {
             className="theme-pill-btn"
             title={isDarkMode ? 'Cambiar a Modo Claro' : 'Cambiar a Modo Oscuro Pro'}
           >
-            {isDarkMode ? <Sun size={16} color="#FBBF24" /> : <Moon size={16} color="var(--accent-primary)" />}
+            {isDarkMode ? <Sun size={15} color="var(--accent-warning)" /> : <Moon size={15} color="var(--accent-primary)" />}
             <span>{isDarkMode ? 'Claro' : 'Oscuro'}</span>
           </button>
 
@@ -710,7 +759,7 @@ const TopNav = ({ title = '' }: { title?: string }) => {
             >
               <Bell className="bell-icon" size={18} color="var(--text-secondary)" />
               {notifications.length > 0 && (
-                <div style={{ position: 'absolute', top: -2, right: -2, width: 9, height: 9, background: 'var(--accent-danger)', borderRadius: '50%', boxShadow: '0 0 8px var(--accent-danger)' }}></div>
+                <div style={{ position: 'absolute', top: -2, right: -2, width: 8, height: 8, background: 'var(--accent-danger)', borderRadius: '50%' }}></div>
               )}
 
               {showPopupNotification && notifications.length > 0 && (
@@ -762,12 +811,12 @@ const TopNav = ({ title = '' }: { title?: string }) => {
                   {notifications.length === 0 ? (
                     <div style={{ padding: '40px 20px', textAlign: 'center', color: 'var(--text-muted)' }}>
                       <BellOff size={32} style={{ margin: '0 auto 12px', opacity: 0.5 }} />
-                      <p style={{ fontSize: '0.85rem', fontWeight: 600 }}>Todo al día · Sin notificaciones</p>
+                      <p style={{ fontSize: '0.85rem', fontWeight: 600 }}>Sin notificaciones pendientes</p>
                     </div>
                   ) : (
                     notifications.slice(0, expandedNotifs ? 100 : 25).map((notif) => {
                       const Icon = notif.icon;
-                      const bgColor = notif.type === 'danger' ? 'var(--accent-danger)' : notif.type === 'warning' ? '#F59E0B' : 'var(--accent-success)';
+                      const bgColor = notif.type === 'danger' ? 'var(--accent-danger)' : notif.type === 'warning' ? 'var(--accent-warning)' : 'var(--accent-success)';
                       const highlightBg = notif.type === 'danger' ? 'var(--accent-danger-light)' : 'transparent';
                       const titleColor = notif.type === 'danger' ? 'var(--accent-danger)' : 'var(--text-primary)';
                       return (
@@ -817,7 +866,7 @@ const TopNav = ({ title = '' }: { title?: string }) => {
             >
               <Mail className="bell-icon" size={18} color="var(--text-secondary)" />
               {unreadAdminMessages.length > 0 && (
-                <div style={{ position: 'absolute', top: -2, right: -2, width: 9, height: 9, background: 'var(--accent-danger)', borderRadius: '50%', boxShadow: '0 0 8px var(--accent-danger)' }}></div>
+                <div style={{ position: 'absolute', top: -2, right: -2, width: 8, height: 8, background: 'var(--accent-danger)', borderRadius: '50%' }}></div>
               )}
             </div>
 
@@ -851,7 +900,7 @@ const TopNav = ({ title = '' }: { title?: string }) => {
                         msg.category === 'urgente'
                           ? 'var(--accent-danger)'
                           : msg.category === 'pago'
-                            ? '#F59E0B'
+                            ? 'var(--accent-warning)'
                             : msg.category === 'actualizacion'
                               ? 'var(--accent-success)'
                               : 'var(--accent-primary)';
@@ -864,7 +913,6 @@ const TopNav = ({ title = '' }: { title?: string }) => {
                             borderBottom: '1px solid var(--border-light)',
                             cursor: 'pointer',
                             background: isUnread ? 'var(--accent-primary-light)' : 'transparent',
-                            borderLeft: isUnread ? `3px solid ${accentColor}` : '3px solid transparent',
                           }}
                         >
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
@@ -887,7 +935,7 @@ const TopNav = ({ title = '' }: { title?: string }) => {
                           </div>
                           <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', lineHeight: 1.45, marginBottom: '6px' }}>{msg.body}</p>
                           <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
-                            Soporte Schopy · {new Date(msg.createdAt).toLocaleString()}
+                            Soporte Schopy, {new Date(msg.createdAt).toLocaleString()}
                           </span>
                         </div>
                       );

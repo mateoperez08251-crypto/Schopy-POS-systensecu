@@ -1,33 +1,109 @@
-import React, { useState } from 'react';
-import { ArrowLeft, Search, Building2, PackagePlus, FileText, Phone, User, Trash2, Save } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Search,
+  Building2,
+  PackagePlus,
+  FileText,
+  Trash2,
+  Save,
+  Calendar,
+  Truck,
+  User,
+  StickyNote,
+  Printer,
+  X,
+} from 'lucide-react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { useAuth } from '../context/AuthContext';
 import { addReceivingLocal } from '../firebase/localReceivingsService';
 import { updateInventoryItem, adjustInventoryStock } from '../firebase/inventoryService';
+import { logAuditEvent } from '../firebase/auditService';
+import { saveExportedFileToDisk } from '../services/diskStorage';
 import { filterSuppliers } from '../utils/suppliers';
 import { smartSearch, isBarcodeLikeQuery, findExactBarcodeMatch } from '../utils/searchEngine';
+import { addMoney, divMoney, mulMoney, roundMoney, roundQty } from '../utils/money';
+import { toDayKey } from '../utils/dateRanges';
 import { addPdfHeaderLogo } from '../utils/storeLogo';
+import RadixSelect from '../components/ui/RadixSelect';
 
-const NewReceiving = ({ inventory, setInventory, suppliers, showToast }: { inventory: any[], setInventory: (inv: any[]) => void, suppliers: any[], showToast?: (m: string, t?: 'success'|'error') => void }) => {
+const PAYMENT_METHOD_OPTIONS = [
+  { value: 'Efectivo', label: 'Efectivo' },
+  { value: 'Transferencia', label: 'Transferencia' },
+  { value: 'Tarjeta', label: 'Tarjeta' },
+  { value: 'Cheque', label: 'Cheque' },
+  { value: 'Crédito Proveedor', label: 'Crédito Proveedor' },
+];
+
+const ENTRY_TYPE_OPTIONS = [
+  { value: 'unit', label: 'Unidades' },
+  { value: 'package', label: 'Cajas / Paq.' },
+];
+
+interface ReceivingLineItem {
+  id: string;
+  name: string;
+  code?: string;
+  sku?: string;
+  stock?: number;
+  costPrice?: number;
+  price?: number;
+  quantity: number;
+  cost: number;
+  salePrice: number;
+  entryType: 'unit' | 'package';
+  unitsPerPackage: number;
+}
+
+const NewReceiving = ({
+  inventory,
+  setInventory,
+  suppliers,
+  showToast,
+}: {
+  inventory: any[];
+  setInventory: (inv: any[]) => void;
+  suppliers: any[];
+  showToast?: (m: string, t?: 'success' | 'error' | 'info') => void;
+}) => {
   const navigate = useNavigate();
   const location = useLocation();
-  const { userData, companyId } = useAuth();
+  const { userData, companyId, currentUser } = useAuth();
+  const effectiveCompanyId = userData?.companyId || companyId || 'local';
+  const currency = userData?.currency || '$';
+
+  // Formulario completo de recepción
   const [supplierSearch, setSupplierSearch] = useState('');
   const [selectedSupplier, setSelectedSupplier] = useState<any>(null);
   const [showSupplierDropdown, setShowSupplierDropdown] = useState(false);
+  const [invoiceNumber, setInvoiceNumber] = useState('');
+  const [supplierNcf, setSupplierNcf] = useState('');
+  const [entryDate, setEntryDate] = useState(() => toDayKey(new Date()));
+  const [condition, setCondition] = useState<'Contado' | 'Crédito'>('Contado');
+  const [paymentMethod, setPaymentMethod] = useState('Efectivo');
+  const [freightCost, setFreightCost] = useState('');
+  const [receivedBy, setReceivedBy] = useState(() => currentUser?.name || userData?.name || 'Admin');
   const [orderNotes, setOrderNotes] = useState('');
+  const [generatePdf, setGeneratePdf] = useState(true);
 
   const [productSearch, setProductSearch] = useState('');
   const [showProductDropdown, setShowProductDropdown] = useState(false);
-  const productSearchRef = React.useRef<HTMLInputElement>(null);
-  const supplierSearchRef = React.useRef<HTMLInputElement>(null);
-  
-  const [items, setItems] = useState<any[]>([]);
+  const productSearchRef = useRef<HTMLInputElement>(null);
+  const supplierSearchRef = useRef<HTMLInputElement>(null);
 
-  React.useEffect(() => {
+  const [items, setItems] = useState<ReceivingLineItem[]>([]);
+  const savingRef = useRef(false);
+  const [isSaving, setIsSaving] = useState(false);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F2') {
+        e.preventDefault();
+        productSearchRef.current?.focus();
+        return;
+      }
       if (e.key !== 'Escape') return;
       if (productSearch.trim() !== '' || showProductDropdown) {
         e.preventDefault();
@@ -45,575 +121,767 @@ const NewReceiving = ({ inventory, setInventory, suppliers, showToast }: { inven
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [productSearch, showProductDropdown, supplierSearch, showSupplierDropdown]);
 
-  React.useEffect(() => {
-    if (location.state) {
-      if (location.state.supplier) {
-        setSelectedSupplier(location.state.supplier);
-      }
-      if (location.state.itemsToOrder) {
-        const formattedItems = location.state.itemsToOrder.map((item: any) => ({
-          ...item,
-          quantity: item.orderQuantity || 1,
-          cost: item.costPrice || 0,
-          entryType: 'unit'
-        }));
-        setItems(formattedItems);
-      }
+  useEffect(() => {
+    const state = location.state as any;
+    if (!state) return;
+    if (state.supplier) {
+      setSelectedSupplier(state.supplier);
+      setSupplierSearch(state.supplier.name || '');
+    }
+    if (Array.isArray(state.itemsToOrder) && state.itemsToOrder.length > 0) {
+      const formattedItems: ReceivingLineItem[] = state.itemsToOrder.map((item: any) => ({
+        id: item.id,
+        name: item.name,
+        code: item.code || item.sku || '',
+        stock: Number(item.stock) || 0,
+        costPrice: Number(item.costPrice) || 0,
+        price: Number(item.price) || 0,
+        quantity: Number(item.orderQuantity) || 1,
+        cost: roundMoney(item.costPrice || 0),
+        salePrice: roundMoney(item.price || 0),
+        entryType: 'unit',
+        unitsPerPackage: 1,
+      }));
+      setItems(formattedItems);
     }
   }, [location.state]);
 
-  // Derived state
-  const filteredSuppliers = filterSuppliers(suppliers, supplierSearch);
-  const filteredProducts = React.useMemo(() => {
+  const filteredSuppliers = useMemo(
+    () => filterSuppliers(suppliers, supplierSearch).slice(0, 8),
+    [suppliers, supplierSearch]
+  );
+
+  const filteredProducts = useMemo(() => {
     if (!productSearch.trim()) return [];
     return smartSearch(inventory, productSearch, ['name', 'code', 'referenceCode', 'category']).slice(0, 12);
   }, [inventory, productSearch]);
 
   const handleSelectSupplier = (supplier: any) => {
     setSelectedSupplier(supplier);
-    setSupplierSearch('');
+    setSupplierSearch(supplier.name || '');
     setShowSupplierDropdown(false);
   };
 
   const handleSelectProduct = (product: any) => {
-    const existing = items.find(item => item.id === product.id);
-    if (existing) {
-      setItems(items.map(item => item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item));
-    } else {
-      setItems([...items, { ...product, quantity: 1, cost: product.costPrice || 0, entryType: 'unit' }]);
-    }
+    setItems((prev) => {
+      const existing = prev.find((item) => item.id === product.id);
+      if (existing) {
+        return prev.map((item) =>
+          item.id === product.id ? { ...item, quantity: roundQty(item.quantity + 1) } : item
+        );
+      }
+      return [
+        ...prev,
+        {
+          id: product.id,
+          name: product.name,
+          code: product.code || product.sku || '',
+          stock: Number(product.stock) || 0,
+          costPrice: Number(product.costPrice) || 0,
+          price: Number(product.price) || 0,
+          quantity: 1,
+          cost: roundMoney(product.costPrice || 0),
+          salePrice: roundMoney(product.price || 0),
+          entryType: 'unit',
+          unitsPerPackage: 1,
+        },
+      ];
+    });
     setProductSearch('');
     setShowProductDropdown(false);
+    setTimeout(() => productSearchRef.current?.focus(), 0);
   };
 
-  const updateItem = (id: string, field: string, value: any) => {
-    setItems(items.map(item => item.id === id ? { ...item, [field]: value } : item));
+  const updateItem = (id: string, field: keyof ReceivingLineItem, value: any) => {
+    setItems((prev) => prev.map((item) => (item.id === id ? { ...item, [field]: value } : item)));
   };
 
   const removeItem = (id: string) => {
-    setItems(items.filter(item => item.id !== id));
+    setItems((prev) => prev.filter((item) => item.id !== id));
   };
 
-  const totalCost = items.reduce((sum, item) => sum + (item.quantity * item.cost), 0);
+  const subtotalCost = useMemo(
+    () => addMoney(...items.map((item) => mulMoney(item.quantity, item.cost))),
+    [items]
+  );
+  const freightVal = useMemo(() => {
+    const parsed = parseFloat(freightCost);
+    return Number.isFinite(parsed) && parsed > 0 ? roundMoney(parsed) : 0;
+  }, [freightCost]);
+  const grandTotalCost = addMoney(subtotalCost, freightVal);
 
-  // Evita que un doble clic sume el stock dos veces
-  const savingRef = React.useRef(false);
-  const [isSaving, setIsSaving] = useState(false);
+  const totalUnitsToAdd = useMemo(
+    () =>
+      roundQty(
+        items.reduce(
+          (acc, it) =>
+            acc + (it.entryType === 'package' ? Number(it.quantity) * (Number(it.unitsPerPackage) || 1) : Number(it.quantity)),
+          0
+        )
+      ),
+    [items]
+  );
+
+  const resolvedSupplierName = selectedSupplier?.name || supplierSearch.trim();
+
   const handleSave = async () => {
     if (savingRef.current) return;
+    if (!resolvedSupplierName) {
+      showToast?.('Selecciona o escribe el nombre del proveedor.', 'error');
+      supplierSearchRef.current?.focus();
+      return;
+    }
+    if (items.length === 0) {
+      showToast?.('Agrega al menos un producto a la entrada.', 'error');
+      productSearchRef.current?.focus();
+      return;
+    }
+
     savingRef.current = true;
     setIsSaving(true);
     try {
-      await doSave();
-    } catch (error) {
+      const updatedInventory = [...inventory];
+      for (const receivedItem of items) {
+        const invIndex = updatedInventory.findIndex((i) => i.id === receivedItem.id);
+        if (invIndex !== -1) {
+          const invProduct = updatedInventory[invIndex];
+          const isPackage = receivedItem.entryType === 'package';
+          const unitsPerPkg = Math.max(1, Number(receivedItem.unitsPerPackage) || 1);
+          const addedUnits = roundQty(isPackage ? receivedItem.quantity * unitsPerPkg : receivedItem.quantity);
+          const unitCost = isPackage ? divMoney(receivedItem.cost, unitsPerPkg) : roundMoney(receivedItem.cost);
+
+          const updatesPayload: Record<string, any> = {
+            costPrice: unitCost,
+            supplier: resolvedSupplierName,
+          };
+          if (receivedItem.salePrice > 0 && receivedItem.salePrice !== roundMoney(invProduct.price || 0)) {
+            updatesPayload.price = roundMoney(receivedItem.salePrice);
+          }
+
+          updatedInventory[invIndex] = {
+            ...invProduct,
+            ...updatesPayload,
+            stock: roundQty((Number(invProduct.stock) || 0) + addedUnits),
+          };
+
+          await updateInventoryItem(invProduct.id, updatesPayload);
+          await adjustInventoryStock(invProduct.id, addedUnits);
+        }
+      }
+      setInventory(updatedInventory);
+
+      const receivingRecord = await addReceivingLocal(effectiveCompanyId, {
+        date: entryDate ? `${entryDate}T${new Date().toTimeString().slice(0, 8)}` : new Date().toISOString(),
+        supplier: resolvedSupplierName,
+        supplierRnc: selectedSupplier?.rnc || '',
+        invoiceNumber: invoiceNumber.trim(),
+        supplierNcf: supplierNcf.trim(),
+        condition,
+        paymentMethod: condition === 'Crédito' ? 'Crédito Proveedor' : paymentMethod,
+        freightCost: freightVal,
+        items: items.length,
+        totalUnits: totalUnitsToAdd,
+        totalCost: grandTotalCost,
+        user: receivedBy.trim() || userData?.name || 'Admin',
+        notes: orderNotes.trim(),
+        receivedItems: items,
+      });
+
+      if (currentUser && effectiveCompanyId) {
+        logAuditEvent(
+          effectiveCompanyId,
+          currentUser.uid || currentUser.id,
+          receivedBy.trim() || userData?.name || 'Admin',
+          'Entrada de Mercancía',
+          `Entrada #${receivingRecord.id.slice(-6)} de ${resolvedSupplierName}${invoiceNumber ? ` (Doc: ${invoiceNumber})` : ''}: ${items.length} línea(s), ${totalUnitsToAdd} uds, total ${currency}${grandTotalCost.toFixed(2)}.`,
+          'info'
+        );
+      }
+
+      if (generatePdf) {
+        const doc = new jsPDF();
+        await addPdfHeaderLogo(doc, userData?.logoUrl, 14, 10, 18, 18);
+
+        doc.setTextColor(20, 25, 35);
+        doc.setFontSize(17);
+        doc.setFont('helvetica', 'bold');
+        doc.text(userData?.companyName || 'SCHOPY POS', 36, 18);
+
+        doc.setFontSize(10);
+        doc.setFont('helvetica', 'bold');
+        doc.text('COMPROBANTE DE ENTRADA DE MERCANCÍA', 196, 18, { align: 'right' });
+
+        doc.setFont('helvetica', 'normal');
+        doc.text(`Fecha de entrada: ${entryDate}`, 14, 34);
+        doc.text(`Condición: ${condition} (${condition === 'Crédito' ? 'Crédito Proveedor' : paymentMethod})`, 196, 34, { align: 'right' });
+
+        doc.setDrawColor(180, 190, 204);
+        doc.setLineWidth(0.4);
+        doc.line(14, 38, 196, 38);
+
+        doc.setFontSize(10);
+        doc.setFont('helvetica', 'bold');
+        doc.text(`Proveedor: ${resolvedSupplierName}`, 14, 46);
+        doc.setFont('helvetica', 'normal');
+        doc.text(`RNC: ${selectedSupplier?.rnc || 'N/A'}`, 14, 52);
+        doc.text(`Factura / Conduce: ${invoiceNumber.trim() || 'N/A'}`, 120, 46);
+        doc.text(`NCF Proveedor: ${supplierNcf.trim() || 'N/A'}`, 120, 52);
+        doc.text(`Recibido por: ${receivedBy.trim() || 'Admin'}`, 14, 58);
+        if (orderNotes.trim()) {
+          doc.text(`Notas: ${orderNotes.trim()}`, 14, 64);
+        }
+
+        const tableData = items.map((item) => {
+          const isPkg = item.entryType === 'package';
+          const qtyTxt = isPkg ? `${item.quantity} Cajas (${item.quantity * item.unitsPerPackage} u.)` : `${item.quantity} Uds.`;
+          return [
+            item.code || 'N/A',
+            item.name,
+            qtyTxt,
+            `${currency}${item.cost.toFixed(2)}`,
+            `${currency}${mulMoney(item.quantity, item.cost).toFixed(2)}`,
+          ];
+        });
+
+        autoTable(doc, {
+          startY: orderNotes.trim() ? 70 : 64,
+          head: [['Código', 'Producto', 'Cantidad', 'Costo Unit.', 'Total']],
+          body: tableData,
+          theme: 'plain',
+          headStyles: { textColor: 20, fontStyle: 'bold', lineWidth: { bottom: 0.4 }, lineColor: 150 },
+          styles: { fontSize: 9.5, cellPadding: 3.5, textColor: 20 },
+          columnStyles: {
+            0: { cellWidth: 28 },
+            2: { halign: 'center', cellWidth: 34 },
+            3: { halign: 'right', cellWidth: 30 },
+            4: { halign: 'right', cellWidth: 32 },
+          },
+        });
+
+        const finalY = (doc as any).lastAutoTable?.finalY || 100;
+        doc.setFontSize(10);
+        doc.text(`Subtotal Mercancía: ${currency}${subtotalCost.toFixed(2)}`, 196, finalY + 10, { align: 'right' });
+        if (freightVal > 0) {
+          doc.text(`Flete / Envío: ${currency}${freightVal.toFixed(2)}`, 196, finalY + 16, { align: 'right' });
+        }
+        doc.setFontSize(13);
+        doc.setFont('helvetica', 'bold');
+        doc.text(`COSTO TOTAL: ${currency}${grandTotalCost.toFixed(2)}`, 196, finalY + (freightVal > 0 ? 24 : 18), { align: 'right' });
+
+        const pdfBytes = doc.output('arraybuffer');
+        const pdfName = `Entrada_${entryDate}_${receivingRecord.id.slice(-6)}.pdf`;
+        await saveExportedFileToDisk('Reportes_PDF', pdfName, pdfBytes, 'application/pdf');
+      }
+
+      showToast?.('Entrada registrada y stock actualizado en SQLite.', 'success');
+      navigate('/receivings');
+    } catch (error: any) {
       console.error('Error guardando la entrada:', error);
-      if (showToast) showToast('Error al guardar la entrada de mercancía', 'error');
+      showToast?.(error?.message || 'Error al guardar la entrada de mercancía.', 'error');
     } finally {
       savingRef.current = false;
       setIsSaving(false);
     }
   };
 
-  const doSave = async () => {
-    if (!selectedSupplier) {
-      alert("Debes seleccionar un proveedor.");
-      return;
-    }
-    if (items.length === 0) {
-      alert("Debes agregar al menos un producto.");
-      return;
-    }
-    // Actualizar inventario (sumar stock real, costo y proveedor)
-    const updatedInventory = [...inventory];
-    for (const receivedItem of items) {
-      const invIndex = updatedInventory.findIndex(i => i.id === receivedItem.id);
-      if (invIndex !== -1) {
-        const invProduct = updatedInventory[invIndex];
-        const isPackage = receivedItem.entryType === 'package';
-        const addedUnits = isPackage ? receivedItem.quantity * (receivedItem.unitsPerPackage || 1) : receivedItem.quantity;
-        
-        const newCost = isPackage ? receivedItem.cost / (receivedItem.unitsPerPackage || 1) : receivedItem.cost;
-        const updatedProduct = {
-          ...invProduct,
-          stock: (Number(invProduct.stock) || 0) + addedUnits,
-          costPrice: newCost,
-          supplier: selectedSupplier.name
-        };
-
-        updatedInventory[invIndex] = updatedProduct;
-
-        // Guardar en Firebase: solo costo/proveedor como datos, y el stock como SUMA atómica
-        // (antes se escribía el producto completo con un stock calculado de una lista vieja).
-        if (updatedProduct.id) {
-          try {
-            await updateInventoryItem(updatedProduct.id, { costPrice: newCost, supplier: selectedSupplier.name });
-            await adjustInventoryStock(updatedProduct.id, Number(addedUnits) || 0);
-          } catch (error) {
-            console.error("Error actualizando producto en FB:", error);
-          }
-        }
-      }
-    }
-    setInventory(updatedInventory);
-
-    // Guardar la recepción en Firestore
-    if (companyId) {
-      await addReceivingLocal(companyId, {
-        date: new Date().toISOString(),
-        supplier: selectedSupplier.name,
-        items: items.length,
-        totalCost: totalCost,
-        user: userData?.name || 'Admin',
-        notes: orderNotes,
-        receivedItems: items
-      });
-    }
-
-    // Generar PDF
-    const doc = new jsPDF();
-    
-    // Logo global de la tienda (con fallback a /app-icon.png)
-    await addPdfHeaderLogo(doc, userData?.logoUrl, 14, 10, 18, 18);
-
-    doc.setTextColor(0, 0, 0);
-    doc.setFontSize(18);
-    doc.setFont('helvetica', 'bold');
-    doc.text(userData?.companyName || 'SCHOPY POS', 36, 18);
-    
-    doc.setFontSize(10);
-    doc.setFont('helvetica', 'normal');
-    doc.setTextColor(0, 0, 0); 
-    doc.text('COMPROBANTE DE ENTRADA', 196, 18, { align: 'right' });
-
-    doc.setFontSize(10);
-    doc.text(`Fecha: ${new Date().toLocaleDateString('es-DO')} ${new Date().toLocaleTimeString('es-DO')}`, 14, 35);
-
-    // Separador
-    doc.setDrawColor(0, 0, 0);
-    doc.setLineWidth(0.5);
-    doc.line(14, 40, 196, 40);
-
-    // Datos del Proveedor
-    doc.setFontSize(12);
-    doc.setFont('helvetica', 'bold');
-    doc.text('DATOS DEL PROVEEDOR', 14, 50);
-    
-    doc.setFontSize(10);
-    doc.setFont('helvetica', 'normal');
-    doc.text(`Empresa: ${selectedSupplier.name}`, 14, 58);
-    doc.text(`RNC / Cédula: ${selectedSupplier.rnc}`, 14, 65);
-    doc.text(`Contacto: ${selectedSupplier.contact}`, 120, 58);
-    doc.text(`Teléfono: ${selectedSupplier.phone}`, 120, 65);
-    
-    if (orderNotes) {
-      doc.text(`Notas/Devoluciones: ${orderNotes}`, 14, 72);
-    }
-
-    // Separador
-    doc.line(14, 78, 196, 78);
-
-    // Tabla de Productos
-    const tableData = items.map(item => {
-      const isPackage = item.entryType === 'package';
-      const quantityText = isPackage ? `${item.quantity} Cajas/Paq.` : `${item.quantity} Unidades`;
-      const actualUnits = isPackage ? item.quantity * (item.unitsPerPackage || 1) : item.quantity;
-      const displayTotal = item.quantity * item.cost;
-      
-      return [
-        item.code || item.sku,
-        item.name,
-        quantityText,
-        `$${item.cost.toLocaleString(undefined, { minimumFractionDigits: 2 })}`,
-        `$${displayTotal.toLocaleString(undefined, { minimumFractionDigits: 2 })}`
-      ];
-    });
-
-    autoTable(doc, {
-      startY: 85,
-      head: [['Código/SKU', 'Producto', 'Cant.', 'Costo Unit.', 'Total']],
-      body: tableData,
-      theme: 'plain',
-      headStyles: { textColor: 0, fontStyle: 'bold', lineWidth: { bottom: 0.5 }, lineColor: 0 },
-      styles: { fontSize: 10, cellPadding: 4, textColor: 0 },
-      columnStyles: {
-        0: { cellWidth: 30 },
-        2: { halign: 'center', cellWidth: 25 },
-        3: { halign: 'right', cellWidth: 35 },
-        4: { halign: 'right', cellWidth: 35 }
-      }
-    });
-
-    // Totales en el Footer
-    const finalY = (doc as any).lastAutoTable.finalY || 100;
-    doc.setFontSize(12);
-    doc.setFont('helvetica', 'bold');
-    doc.text('Resumen de Entrada', 120, finalY + 15);
-    doc.setFontSize(14);
-    doc.setTextColor(15, 23, 42); // slate-900
-    doc.text(`Costo Total: $${totalCost.toLocaleString(undefined, { minimumFractionDigits: 2 })}`, 120, finalY + 23);
-
-    // Descargar en lugar de abrir pestaña
-    const pdfFilename = `Comprobante_Entrada_${new Date().getTime()}.pdf`;
-    doc.save(pdfFilename);
-    
-    if (showToast) showToast('Entrada guardada y PDF descargado correctamente', 'success');
-    // Navegar
-    navigate('/receivings');
-  };
-
   return (
-    <div style={{ padding: '24px', maxWidth: '1200px', margin: '0 auto', width: '100%', paddingBottom: '100px' }}>
-      
-      {/* Header */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '16px', marginBottom: '24px' }}>
-        <button onClick={() => navigate('/receivings')} style={{
-          width: '40px', height: '40px', borderRadius: '12px', border: '1px solid var(--border-light)',
-          background: 'var(--bg-card)', display: 'flex', alignItems: 'center', justifyContent: 'center',
-          cursor: 'pointer', color: 'var(--text-secondary)', transition: 'all 0.2s'
-        }} className="hover:bg-[var(--bg-app)]">
-          <ArrowLeft size={20} />
-        </button>
-        <div>
-          <h1 style={{ fontSize: '1.75rem', fontWeight: 800, color: 'var(--text-primary)' }}>Nueva Entrada</h1>
-          <p style={{ color: 'var(--text-secondary)', marginTop: '4px' }}>Registra una recepción de mercancía al inventario</p>
-        </div>
-      </div>
-
-      {/* Sección 1: Proveedor */}
-      <div className="card" style={{ padding: '24px', marginBottom: '24px' }}>
-        <h2 style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--text-primary)', marginBottom: '20px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <Building2 size={20} color="var(--accent-primary)" /> 1. Datos del Proveedor
-        </h2>
-        
-        <div style={{ display: 'grid', gridTemplateColumns: selectedSupplier ? '300px 1fr' : '1fr', gap: '24px' }}>
-          
-          {/* Buscador */}
-          <div style={{ position: 'relative' }}>
-            <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px', display: 'block' }}>Buscar Proveedor Existente</label>
-            <div style={{ position: 'relative' }}>
-              <Search size={20} color="var(--text-muted)" style={{ position: 'absolute', left: '16px', top: '50%', transform: 'translateY(-50%)', zIndex: 1 }} />
-              <input 
-                ref={supplierSearchRef}
-                type="text" placeholder="Buscar por nombre o RNC..." 
-                style={{ 
-                  width: '100%', height: '54px', paddingLeft: '48px', paddingRight: '16px',
-                  backgroundColor: 'var(--bg-app)', border: '1px solid var(--border-light)',
-                  borderRadius: '12px', color: 'var(--text-primary)', fontSize: '1rem', fontWeight: 500,
-                  transition: 'all 0.2s', outline: 'none'
-                }}
-                value={supplierSearch}
-                onChange={(e) => {
-                  setSupplierSearch(e.target.value);
-                  setShowSupplierDropdown(true);
-                }}
-                onFocus={(e) => {
-                  e.target.style.boxShadow = '0 0 0 2px var(--accent-primary), 0 0 20px rgba(79, 70, 229, 0.15)';
-                  e.target.style.borderColor = 'var(--accent-primary)';
-                  setShowSupplierDropdown(true);
-                }}
-                onBlur={(e) => {
-                  e.target.style.boxShadow = 'none';
-                  e.target.style.borderColor = 'var(--border-light)';
-                  setTimeout(() => setShowSupplierDropdown(false), 200); // Delay for click
-                }}
-              />
-            </div>
-            
-            {showSupplierDropdown && (
-              <div style={{
-                position: 'absolute', top: '100%', left: 0, right: 0, marginTop: '8px',
-                background: 'var(--bg-card)', borderRadius: '12px', border: '1px solid var(--border-light)',
-                boxShadow: '0 10px 30px rgba(0,0,0,0.2)', zIndex: 10, maxHeight: '320px', overflowY: 'auto'
-              }}>
-                {filteredSuppliers.length > 0 ? (
-                  filteredSuppliers.map(s => (
-                    <div key={s.id} onClick={() => handleSelectSupplier(s)} style={{
-                      padding: '12px 16px', cursor: 'pointer', borderBottom: '1px solid var(--border-light)',
-                      display: 'flex', justifyContent: 'space-between', alignItems: 'center'
-                    }} className="hover:bg-[var(--bg-app)]">
-                      <div>
-                        <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{s.name}</div>
-                        <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>RNC: {s.rnc || 'N/A'}</div>
-                      </div>
-                    </div>
-                  ))
-                ) : (
-                  <div style={{ padding: '16px', color: 'var(--text-secondary)', textAlign: 'center' }}>No se encontraron resultados</div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Tarjetas de Info Auto-completadas */}
-          {selectedSupplier && (
-            <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
-              
-              <div style={{ flex: 1, minWidth: '200px', background: 'var(--bg-app)', border: '1px solid var(--accent-primary)', borderRadius: '12px', padding: '16px', display: 'flex', alignItems: 'center', gap: '16px' }}>
-                <div style={{ width: '40px', height: '40px', borderRadius: '10px', background: 'rgba(79, 70, 229, 0.1)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  <Building2 size={20} color="var(--accent-primary)" />
-                </div>
-                <div>
-                  <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: 600 }}>EMPRESA</div>
-                  <div style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--text-primary)' }}>{selectedSupplier.name}</div>
-                </div>
-              </div>
-
-              <div style={{ flex: 1, minWidth: '200px', background: 'var(--bg-app)', border: '1px solid var(--border-light)', borderRadius: '12px', padding: '16px', display: 'flex', alignItems: 'center', gap: '16px' }}>
-                <div style={{ width: '40px', height: '40px', borderRadius: '10px', background: 'var(--bg-card)', border: '1px solid var(--border-light)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  <FileText size={20} color="var(--text-secondary)" />
-                </div>
-                <div>
-                  <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: 600 }}>RNC / CÉDULA</div>
-                  <div style={{ fontSize: '1.1rem', fontWeight: 600, color: 'var(--text-primary)' }}>{selectedSupplier.rnc || 'N/A'}</div>
-                </div>
-              </div>
-
-              <div style={{ flex: 1, minWidth: '200px', background: 'var(--bg-app)', border: '1px solid var(--border-light)', borderRadius: '12px', padding: '16px', display: 'flex', alignItems: 'center', gap: '16px' }}>
-                <div style={{ width: '40px', height: '40px', borderRadius: '10px', background: 'var(--bg-card)', border: '1px solid var(--border-light)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  <User size={20} color="var(--text-secondary)" />
-                </div>
-                <div>
-                  <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: 600 }}>CONTACTO</div>
-                  <div style={{ fontSize: '1rem', fontWeight: 600, color: 'var(--text-primary)' }}>{selectedSupplier.contact}</div>
-                  <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>{selectedSupplier.phone}</div>
-                </div>
-              </div>
-
-            </div>
-          )}
-
-          {/* Notas de devoluciones / pedidos */}
-          <div style={{ marginTop: '16px' }}>
-            <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '8px', display: 'block' }}>
-              Notas (Devoluciones, Pedidos Pendientes...)
-            </label>
-            <div style={{ position: 'relative' }}>
-              <FileText size={20} color="var(--text-muted)" style={{ position: 'absolute', left: '16px', top: '16px', zIndex: 1 }} />
-              <textarea 
-                placeholder="Escribe notas relevantes para este pedido o proveedor..." 
-                value={orderNotes}
-                onChange={(e) => setOrderNotes(e.target.value)}
-                style={{ 
-                  width: '100%', padding: '16px 16px 16px 44px', borderRadius: 'var(--radius-md)', 
-                  border: '1px solid var(--border-medium)', background: 'var(--bg-card)', 
-                  color: 'var(--text-primary)', outline: 'none', resize: 'vertical', minHeight: '80px'
-                }}
-              />
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Sección 2: Productos */}
-      <div className="card" style={{ padding: '0', overflow: 'hidden' }}>
-        
-        <div style={{ padding: '24px', borderBottom: '1px solid var(--border-light)', background: 'linear-gradient(to right, rgba(79, 70, 229, 0.03), transparent)' }}>
-          <h2 style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--text-primary)', marginBottom: '16px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <PackagePlus size={20} color="var(--accent-primary)" /> 2. Agregar Productos a la Entrada
-          </h2>
-          
-          <div style={{ position: 'relative', maxWidth: '500px' }}>
-            <Search size={20} color="var(--text-muted)" style={{ position: 'absolute', left: '16px', top: '50%', transform: 'translateY(-50%)', zIndex: 1 }} />
-            <input 
-              ref={productSearchRef}
-              type="text" placeholder="Buscar producto por nombre o código (ESC para limpiar)..." 
-              style={{ 
-                width: '100%', height: '54px', paddingLeft: '48px', paddingRight: '16px',
-                backgroundColor: 'var(--bg-app)', border: '1px solid var(--border-light)',
-                borderRadius: '12px', color: 'var(--text-primary)', fontSize: '1rem', fontWeight: 500,
-                transition: 'all 0.2s', outline: 'none'
-              }}
-              value={productSearch}
-              onChange={(e) => {
-                setProductSearch(e.target.value);
-                setShowProductDropdown(true);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && productSearch.trim() !== '') {
-                  e.preventDefault();
-                  const trimmed = productSearch.trim();
-                  if (filteredProducts.length > 0) {
-                    if (isBarcodeLikeQuery(trimmed)) {
-                      const exact = findExactBarcodeMatch(filteredProducts, trimmed);
-                      if (exact) handleSelectProduct(exact);
-                      else if (filteredProducts.length === 1) handleSelectProduct(filteredProducts[0]);
-                      else showToast?.(`Código "${trimmed}" no está registrado exactamente`, 'error');
-                    } else {
-                      handleSelectProduct(filteredProducts[0]);
-                    }
-                  } else {
-                    showToast?.(`Código o producto "${trimmed}" no encontrado`, 'error');
-                  }
-                }
-              }}
-              onFocus={(e) => {
-                e.target.style.boxShadow = '0 0 0 2px var(--accent-primary), 0 0 20px rgba(79, 70, 229, 0.15)';
-                e.target.style.borderColor = 'var(--accent-primary)';
-                setShowProductDropdown(true);
-              }}
-              onBlur={(e) => {
-                e.target.style.boxShadow = 'none';
-                e.target.style.borderColor = 'var(--border-light)';
-                setTimeout(() => setShowProductDropdown(false), 200); // Delay for click
-              }}
-            />
-            {showProductDropdown && productSearch && (
-              <div style={{
-                position: 'absolute', top: '100%', left: 0, right: 0, marginTop: '8px',
-                background: 'var(--bg-card)', borderRadius: '12px', border: '1px solid var(--border-light)',
-                boxShadow: '0 10px 30px rgba(0,0,0,0.2)', zIndex: 10, overflow: 'hidden'
-              }}>
-                {filteredProducts.length > 0 ? (
-                  filteredProducts.map(p => (
-                    <div key={p.id} onClick={() => handleSelectProduct(p)} style={{
-                      padding: '12px 16px', cursor: 'pointer', borderBottom: '1px solid var(--border-light)',
-                      display: 'flex', justifyContent: 'space-between', alignItems: 'center'
-                    }} className="hover:bg-[var(--bg-app)]">
-                      <div>
-                        <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{p.name}</div>
-                        <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>SKU: {p.code}</div>
-                      </div>
-                      <div style={{ fontWeight: 600, color: 'var(--accent-primary)' }}>
-                        Cost. Ref: ${p.costPrice}
-                      </div>
-                    </div>
-                  ))
-                ) : (
-                  <div style={{ padding: '16px', color: 'var(--text-secondary)', textAlign: 'center' }}>Producto no encontrado</div>
-                )}
-              </div>
-            )}
-          </div>
+    <div className="module-flush">
+      {/* Barra operativa superior al ras */}
+      <div
+        style={{
+          padding: '7px 18px',
+          borderBottom: '1px solid var(--border-medium)',
+          background: 'var(--pos-strip-bg)',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: '12px',
+          flexWrap: 'wrap',
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          <button
+            type="button"
+            onClick={() => navigate('/receivings')}
+            className="btn btn-outline"
+            style={{ height: '30px', padding: '0 10px', fontSize: '0.76rem' }}
+          >
+            <ArrowLeft size={14} /> Historial de Entradas
+          </button>
+          <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+            F2 Buscar producto / ESC Limpiar
+          </span>
         </div>
 
-        {/* Tabla de ítems */}
-        <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
-          <thead>
-            <tr style={{ background: 'var(--bg-app)', borderBottom: '1px solid var(--border-light)' }}>
-              <th style={{ padding: '16px 24px', fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-muted)', width: '40%' }}>PRODUCTO</th>
-              <th style={{ padding: '16px 24px', fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-muted)' }}>CANTIDAD RECIBIDA</th>
-              <th style={{ padding: '16px 24px', fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-muted)' }}>COSTO UNITARIO ($)</th>
-              <th style={{ padding: '16px 24px', fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-muted)', textAlign: 'right' }}>TOTAL</th>
-              <th style={{ padding: '16px 24px', width: '50px' }}></th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.length === 0 ? (
-              <tr>
-                <td colSpan={5} style={{ padding: '40px', textAlign: 'center', color: 'var(--text-muted)' }}>
-                  Aún no has agregado productos a esta entrada.
-                </td>
-              </tr>
-            ) : (
-              items.map((item) => (
-                <tr key={item.id} style={{ borderBottom: '1px solid var(--border-light)' }}>
-                  <td style={{ padding: '16px 24px' }}>
-                    <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{item.name}</div>
-                    <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>{item.code}</div>
-                  </td>
-                  <td style={{ padding: '16px 24px' }}>
-                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                      <input 
-                        type="number" min="1"
-                        onWheel={(e) => (e.target as HTMLInputElement).blur()}
-                        style={{ 
-                          width: '80px', height: '40px', padding: '0 12px',
-                          backgroundColor: 'var(--bg-app)', border: '1px solid var(--border-light)',
-                          borderRadius: '8px', color: 'var(--text-primary)', fontWeight: 600,
-                          outline: 'none', textAlign: 'center'
-                        }}
-                        value={item.quantity}
-                        onChange={(e) => updateItem(item.id, 'quantity', parseInt(e.target.value) || 1)}
-                      />
-                      <select 
-                        value={item.entryType}
-                        onChange={(e) => updateItem(item.id, 'entryType', e.target.value)}
-                        style={{ 
-                          height: '40px', padding: '0 12px',
-                          backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-light)',
-                          borderRadius: '8px', color: 'var(--text-secondary)', fontWeight: 500,
-                          outline: 'none', cursor: 'pointer'
-                        }}
-                      >
-                        <option value="unit">Unidades</option>
-                        <option value="package">Cajas/Paq.</option>
-                      </select>
-                      {item.entryType === 'package' && (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', marginLeft: '4px' }}>
-                          <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: 500 }}>de</span>
-                          <input 
-                            type="number" min="1"
-                            onWheel={(e) => (e.target as HTMLInputElement).blur()}
-                            value={item.unitsPerPackage || 1}
-                            onChange={(e) => updateItem(item.id, 'unitsPerPackage', parseInt(e.target.value) || 1)}
-                            style={{ 
-                              width: '50px', height: '32px', padding: '0 4px',
-                              backgroundColor: 'var(--bg-app)', border: '1px solid var(--border-light)',
-                              borderRadius: '6px', color: 'var(--text-primary)', fontWeight: 600,
-                              outline: 'none', textAlign: 'center', fontSize: '0.85rem'
-                            }}
-                            title="Unidades por caja"
-                          />
-                          <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: 500 }}>u.</span>
-                        </div>
-                      )}
-                    </div>
-                  </td>
-                  <td style={{ padding: '16px 24px' }}>
-                    <input 
-                      type="number" min="0" step="0.01"
-                      onWheel={(e) => (e.target as HTMLInputElement).blur()}
-                      style={{ 
-                        width: '120px', height: '40px', padding: '0 12px',
-                        backgroundColor: 'var(--bg-app)', border: '1px solid var(--border-light)',
-                        borderRadius: '8px', color: 'var(--text-primary)', fontWeight: 600,
-                        outline: 'none'
-                      }}
-                      value={item.cost}
-                      onChange={(e) => updateItem(item.id, 'cost', parseFloat(e.target.value) || 0)}
-                    />
-                  </td>
-                  <td style={{ padding: '16px 24px', textAlign: 'right', fontWeight: 700, color: 'var(--accent-primary)', fontSize: '1.1rem' }}>
-                    ${(item.quantity * item.cost).toLocaleString(undefined, { minimumFractionDigits: 2 })}
-                  </td>
-                  <td style={{ padding: '16px 24px' }}>
-                    <button onClick={() => removeItem(item.id)} style={{
-                      background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer',
-                      padding: '8px', borderRadius: '8px', display: 'flex', alignItems: 'center'
-                    }} className="hover:bg-red-500/10">
-                      <Trash2 size={18} />
-                    </button>
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-
-        {/* Totales y Botón Guardar */}
-        {items.length > 0 && (
-          <div style={{ padding: '24px', background: 'var(--bg-app)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <div>
-              <div style={{ fontSize: '0.9rem', color: 'var(--text-secondary)', fontWeight: 600 }}>Resumen de Entrada</div>
-              <div style={{ fontSize: '2rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-                ${totalCost.toLocaleString(undefined, { minimumFractionDigits: 2 })}
-              </div>
-              <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-                {items.reduce((sum, i) => sum + i.quantity, 0)} artículos en total
-              </div>
-            </div>
-            
-            <button 
-              className="btn btn-primary" 
-              onClick={handleSave}
-              disabled={isSaving}
-              style={{ padding: '0 32px', height: '54px', fontSize: '1rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          {items.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setItems([])}
+              className="btn btn-outline"
+              style={{ height: '30px', padding: '0 10px', fontSize: '0.76rem', color: 'var(--accent-danger)', borderColor: 'var(--accent-danger)' }}
             >
-              <Save size={20} /> Guardar Entrada
+              <Trash2 size={13} /> Vaciar lista
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Área principal de 2 columnas pegadas */}
+      <div style={{ flex: 1, minHeight: 0, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 332px' }}>
+        {/* COLUMNA IZQUIERDA: Formulario completo + buscador + tabla */}
+        <div style={{ borderRight: '1px solid var(--border-medium)', display: 'flex', flexDirection: 'column', minHeight: 0, background: 'var(--pos-surface)' }}>
+          {/* Formulario completo de recepción */}
+          <div style={{ padding: '12px 18px', borderBottom: '1px solid var(--border-medium)', display: 'flex', flexDirection: 'column', gap: '8px', flexShrink: 0, position: 'relative', zIndex: 80 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(180px, 1.5fr) minmax(115px, 0.9fr) minmax(120px, 0.95fr) minmax(125px, 0.85fr)', gap: '8px', alignItems: 'end' }}>
+              <div style={{ position: 'relative' }}>
+                <label className="pos-form-label">
+                  <Building2 size={11} /> Proveedor *
+                </label>
+                <input
+                  ref={supplierSearchRef}
+                  type="text"
+                  placeholder="Buscar o escribir proveedor..."
+                  value={supplierSearch}
+                  onChange={(e) => {
+                    setSupplierSearch(e.target.value);
+                    if (selectedSupplier && e.target.value !== selectedSupplier.name) {
+                      setSelectedSupplier(null);
+                    }
+                    setShowSupplierDropdown(true);
+                  }}
+                  onFocus={() => setShowSupplierDropdown(true)}
+                  onBlur={() => setTimeout(() => setShowSupplierDropdown(false), 180)}
+                  className="pos-input"
+                  style={{ borderColor: !resolvedSupplierName ? 'var(--accent-primary)' : 'var(--border-medium)' }}
+                />
+                {showSupplierDropdown && filteredSuppliers.length > 0 && (
+                  <div style={{ position: 'absolute', top: 'calc(100% + 4px)', left: 0, right: 0, zIndex: 120, background: 'var(--pos-surface)', border: '1px solid var(--border-medium)', borderRadius: '7px', boxShadow: 'var(--shadow-lg)', maxHeight: '240px', overflowY: 'auto' }}>
+                    {filteredSuppliers.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectSupplier(s);
+                        }}
+                        style={{ width: '100%', textAlign: 'left', padding: '8px 12px', border: 'none', borderBottom: '1px solid var(--border-light)', background: 'transparent', cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}
+                      >
+                        <span style={{ fontWeight: 600, fontSize: '0.83rem', color: 'var(--text-primary)' }}>{s.name}</span>
+                        <span className="pos-num" style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>{s.rnc || s.phone || ''}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="pos-form-label"><FileText size={11} /> Factura / Conduce #</label>
+                <input
+                  type="text"
+                  placeholder="Ej. FAC-00482"
+                  value={invoiceNumber}
+                  onChange={(e) => setInvoiceNumber(e.target.value)}
+                  className="pos-input pos-num"
+                />
+              </div>
+
+              <div>
+                <label className="pos-form-label">NCF Proveedor</label>
+                <input
+                  type="text"
+                  placeholder="Ej. B0100001234"
+                  value={supplierNcf}
+                  onChange={(e) => setSupplierNcf(e.target.value.toUpperCase())}
+                  className="pos-input pos-num"
+                />
+              </div>
+
+              <div>
+                <label className="pos-form-label"><Calendar size={11} /> Fecha de entrada</label>
+                <input
+                  type="date"
+                  value={entryDate}
+                  onChange={(e) => setEntryDate(e.target.value)}
+                  className="pos-input pos-num"
+                />
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(115px, 0.9fr) minmax(125px, 1fr) minmax(78px, 0.65fr) minmax(105px, 0.85fr) minmax(110px, 1.15fr)', gap: '8px', alignItems: 'end' }}>
+              <div>
+                <label className="pos-form-label">Condición de compra</label>
+                <div className="pos-segment" style={{ gridTemplateColumns: '1fr 1fr' }}>
+                  <button
+                    type="button"
+                    onClick={() => setCondition('Contado')}
+                    className={`pos-segment-btn${condition === 'Contado' ? ' is-active' : ''}`}
+                  >
+                    Contado
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCondition('Crédito')}
+                    className={`pos-segment-btn${condition === 'Crédito' ? ' is-active-credit' : ''}`}
+                  >
+                    Crédito
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="pos-form-label">Método de pago</label>
+                <RadixSelect
+                  value={condition === 'Crédito' ? 'Crédito Proveedor' : paymentMethod}
+                  onValueChange={setPaymentMethod}
+                  disabled={condition === 'Crédito'}
+                  options={PAYMENT_METHOD_OPTIONS}
+                  ariaLabel="Método de pago de la compra"
+                />
+              </div>
+
+              <div>
+                <label className="pos-form-label"><Truck size={11} /> Flete ({currency})</label>
+                <input
+                  type="text"
+                  placeholder="0.00"
+                  value={freightCost}
+                  onChange={(e) => setFreightCost(e.target.value.replace(/[^0-9.,]/g, '').replace(',', '.'))}
+                  className="pos-input pos-num"
+                />
+              </div>
+
+              <div>
+                <label className="pos-form-label"><User size={11} /> Recibido por</label>
+                <input
+                  type="text"
+                  value={receivedBy}
+                  onChange={(e) => setReceivedBy(e.target.value)}
+                  className="pos-input"
+                />
+              </div>
+
+              <div>
+                <label className="pos-form-label"><StickyNote size={11} /> Nota / Observación</label>
+                <input
+                  type="text"
+                  placeholder="Devoluciones, bultos, novedades..."
+                  value={orderNotes}
+                  onChange={(e) => setOrderNotes(e.target.value)}
+                  className="pos-input"
+                />
+              </div>
+            </div>
+
+            {selectedSupplier && (
+              <div style={{ paddingTop: '6px', borderTop: '1px solid var(--border-light)', display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                <span>Proveedor registrado: <strong style={{ color: 'var(--text-primary)' }}>{selectedSupplier.name}</strong></span>
+                {selectedSupplier.rnc && <span className="pos-num">RNC: <strong style={{ color: 'var(--text-primary)' }}>{selectedSupplier.rnc}</strong></span>}
+                {selectedSupplier.contact && <span>Contacto: <strong style={{ color: 'var(--text-primary)' }}>{selectedSupplier.contact}</strong></span>}
+                {selectedSupplier.phone && <span className="pos-num">Tel: <strong style={{ color: 'var(--text-primary)' }}>{selectedSupplier.phone}</strong></span>}
+              </div>
+            )}
+          </div>
+
+          {/* Barra de búsqueda de productos pegada directamente encima de la tabla */}
+          <div style={{ padding: '10px 18px', borderBottom: '1px solid var(--border-medium)', position: 'relative', zIndex: 70, flexShrink: 0, background: 'var(--pos-surface)' }}>
+            <div style={{ position: 'relative' }}>
+              <Search size={15} style={{ position: 'absolute', left: '11px', top: '50%', transform: 'translateY(-50%)', color: 'var(--pos-accent-text)' }} />
+              <input
+                ref={productSearchRef}
+                type="text"
+                placeholder="Escanear código de barra o buscar producto por nombre / SKU para ingresar stock..."
+                value={productSearch}
+                onChange={(e) => {
+                  setProductSearch(e.target.value);
+                  setShowProductDropdown(true);
+                }}
+                onFocus={() => setShowProductDropdown(true)}
+                onBlur={() => setTimeout(() => setShowProductDropdown(false), 180)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && productSearch.trim() !== '') {
+                    e.preventDefault();
+                    const trimmed = productSearch.trim();
+                    if (filteredProducts.length > 0) {
+                      if (isBarcodeLikeQuery(trimmed)) {
+                        const exact = findExactBarcodeMatch(filteredProducts, trimmed);
+                        if (exact) handleSelectProduct(exact);
+                        else if (filteredProducts.length === 1) handleSelectProduct(filteredProducts[0]);
+                        else showToast?.(`Código "${trimmed}" no coincide exactamente.`, 'error');
+                      } else {
+                        handleSelectProduct(filteredProducts[0]);
+                      }
+                    } else {
+                      showToast?.(`Producto "${trimmed}" no encontrado.`, 'error');
+                    }
+                  }
+                }}
+                className="pos-input"
+                style={{ height: '36px', paddingLeft: '34px', paddingRight: productSearch ? '64px' : '12px', border: '1.5px solid var(--accent-primary)', fontSize: '0.86rem' }}
+              />
+              {productSearch && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProductSearch('');
+                    productSearchRef.current?.focus();
+                  }}
+                  style={{ position: 'absolute', right: '6px', top: '50%', transform: 'translateY(-50%)', background: 'var(--pos-strip-bg)', border: '1px solid var(--border-medium)', borderRadius: '4px', padding: '2px 6px', cursor: 'pointer', color: 'var(--text-secondary)', fontSize: '0.68rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '3px' }}
+                >
+                  <X size={11} /> ESC
+                </button>
+              )}
+
+              {showProductDropdown && productSearch.trim() !== '' && (
+                <div style={{ position: 'absolute', top: 'calc(100% + 4px)', left: 0, right: 0, zIndex: 120, background: 'var(--pos-surface)', border: '1px solid var(--border-medium)', borderRadius: '7px', boxShadow: 'var(--shadow-lg)', maxHeight: '270px', overflowY: 'auto' }}>
+                  {filteredProducts.length > 0 ? (
+                    filteredProducts.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectProduct(p);
+                        }}
+                        style={{ width: '100%', textAlign: 'left', padding: '9px 14px', border: 'none', borderBottom: '1px solid var(--border-light)', background: 'transparent', cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}
+                      >
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: '0.85rem', color: 'var(--text-primary)' }}>{p.name}</div>
+                          <div className="pos-num" style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                            SKU: {p.code || 'N/A'} — Stock actual: <strong>{p.stock || 0}</strong>
+                          </div>
+                        </div>
+                        <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                          <div className="pos-num" style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--pos-accent-text)' }}>
+                            Costo: {currency}{(Number(p.costPrice) || 0).toFixed(2)}
+                          </div>
+                          <div className="pos-num" style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                            Venta: {currency}{(Number(p.price) || 0).toFixed(2)}
+                          </div>
+                        </div>
+                      </button>
+                    ))
+                  ) : (
+                    <div style={{ padding: '14px', textAlign: 'center', fontSize: '0.84rem', color: 'var(--text-muted)' }}>
+                      No se encontraron productos en el inventario
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Tabla de artículos recibidos */}
+          <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
+            <table className="pos-table">
+              <thead>
+                <tr>
+                  <th style={{ paddingLeft: '18px' }}>Producto</th>
+                  <th style={{ width: '84px', textAlign: 'center' }}>Cantidad</th>
+                  <th style={{ width: '165px' }}>Presentación</th>
+                  <th style={{ width: '110px', textAlign: 'right' }}>Costo ({currency})</th>
+                  <th style={{ width: '110px', textAlign: 'right' }}>P. Venta ({currency})</th>
+                  <th style={{ width: '110px', textAlign: 'right' }}>Subtotal</th>
+                  <th style={{ width: '42px', paddingRight: '12px' }}></th>
+                </tr>
+              </thead>
+              {items.length > 0 && (
+                <tbody>
+                  {items.map((item) => {
+                    const isPkg = item.entryType === 'package';
+                    const addedUnits = roundQty(isPkg ? item.quantity * item.unitsPerPackage : item.quantity);
+                    const nextStock = roundQty((Number(item.stock) || 0) + addedUnits);
+                    const unitCost = isPkg ? divMoney(item.cost, Math.max(1, item.unitsPerPackage)) : item.cost;
+                    const marginPct = item.salePrice > 0 && unitCost > 0
+                      ? Math.round(((item.salePrice - unitCost) / item.salePrice) * 100)
+                      : null;
+
+                    return (
+                      <tr key={item.id}>
+                        <td style={{ padding: '8px 10px 8px 18px' }}>
+                          <div style={{ fontWeight: 700, fontSize: '0.84rem', color: 'var(--text-primary)' }}>{item.name}</div>
+                          <div className="pos-num" style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
+                            {item.code || 'Sin SKU'} — Stock: {item.stock || 0} → <strong style={{ color: 'var(--accent-success)' }}>{nextStock}</strong>
+                            {marginPct !== null && ` — Margen ${marginPct}%`}
+                          </div>
+                        </td>
+                        <td style={{ padding: '8px 6px', textAlign: 'center' }}>
+                          <input
+                            type="number"
+                            min="1"
+                            step="1"
+                            onWheel={(e) => e.currentTarget.blur()}
+                            value={item.quantity}
+                            onChange={(e) => updateItem(item.id, 'quantity', Math.max(1, parseFloat(e.target.value) || 1))}
+                            className="pos-input pos-num"
+                            style={{ textAlign: 'center', fontWeight: 700, height: '30px', padding: '0 6px' }}
+                          />
+                        </td>
+                        <td style={{ padding: '8px 6px' }}>
+                          <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                            <div style={{ flex: 1 }}>
+                              <RadixSelect
+                                value={item.entryType}
+                                onValueChange={(v) => updateItem(item.id, 'entryType', v as 'unit' | 'package')}
+                                options={ENTRY_TYPE_OPTIONS}
+                                style={{ height: '30px', fontSize: '0.76rem' }}
+                              />
+                            </div>
+                            {isPkg && (
+                              <input
+                                type="number"
+                                min="1"
+                                title="Unidades por caja"
+                                onWheel={(e) => e.currentTarget.blur()}
+                                value={item.unitsPerPackage}
+                                onChange={(e) => updateItem(item.id, 'unitsPerPackage', Math.max(1, parseInt(e.target.value, 10) || 1))}
+                                className="pos-input pos-num"
+                                style={{ width: '48px', height: '30px', textAlign: 'center', padding: '0 4px', fontWeight: 700 }}
+                              />
+                            )}
+                          </div>
+                        </td>
+                        <td style={{ padding: '8px 6px' }}>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            onWheel={(e) => e.currentTarget.blur()}
+                            value={item.cost}
+                            onChange={(e) => updateItem(item.id, 'cost', Math.max(0, parseFloat(e.target.value) || 0))}
+                            className="pos-input pos-num"
+                            style={{ textAlign: 'right', fontWeight: 700, height: '30px', padding: '0 8px' }}
+                          />
+                        </td>
+                        <td style={{ padding: '8px 6px' }}>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            onWheel={(e) => e.currentTarget.blur()}
+                            value={item.salePrice}
+                            onChange={(e) => updateItem(item.id, 'salePrice', Math.max(0, parseFloat(e.target.value) || 0))}
+                            className="pos-input pos-num"
+                            style={{ textAlign: 'right', fontWeight: 600, height: '30px', padding: '0 8px' }}
+                          />
+                        </td>
+                        <td className="pos-num" style={{ padding: '8px 10px', textAlign: 'right', fontWeight: 800, fontSize: '0.86rem', color: 'var(--pos-accent-text)' }}>
+                          {currency}{mulMoney(item.quantity, item.cost).toFixed(2)}
+                        </td>
+                        <td style={{ padding: '8px 12px 8px 4px', textAlign: 'center' }}>
+                          <button
+                            type="button"
+                            onClick={() => removeItem(item.id)}
+                            title="Quitar producto"
+                            style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--accent-danger)', padding: '4px' }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              )}
+            </table>
+
+            {items.length === 0 && (
+              <div className="pos-cart-empty">
+                <PackagePlus size={30} style={{ opacity: 0.28, marginBottom: '8px' }} />
+                <p style={{ margin: '0 0 4px', fontSize: '0.88rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                  No hay productos en esta entrada
+                </p>
+                <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                  Escanea un código de barras o presiona F2 para buscar y agregar mercancía.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* COLUMNA DERECHA: Resumen de Entrada */}
+        <aside style={{ background: 'var(--pos-panel-bg)', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+          <div style={{ padding: '10px 18px', borderBottom: '1px solid var(--border-medium)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <h2 style={{ margin: 0, fontSize: '0.9rem', fontWeight: 800, color: 'var(--text-primary)' }}>Resumen de Entrada</h2>
+            <span className="pos-num" style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+              {items.length} {items.length === 1 ? 'línea' : 'líneas'}
+            </span>
+          </div>
+
+          <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
+            <div style={{ padding: '12px 18px', borderBottom: '1px solid var(--border-light)', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '0.81rem' }}>
+              <div className="flex-between" style={{ gap: '8px' }}>
+                <span style={{ color: 'var(--text-secondary)' }}>Proveedor</span>
+                <strong style={{ color: resolvedSupplierName ? 'var(--text-primary)' : 'var(--accent-warning)', textAlign: 'right' }}>
+                  {resolvedSupplierName || 'Sin seleccionar'}
+                </strong>
+              </div>
+              {invoiceNumber.trim() && (
+                <div className="flex-between">
+                  <span style={{ color: 'var(--text-secondary)' }}>Documento</span>
+                  <span className="pos-num" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{invoiceNumber}</span>
+                </div>
+              )}
+              <div className="flex-between">
+                <span style={{ color: 'var(--text-secondary)' }}>Condición</span>
+                <strong style={{ color: condition === 'Crédito' ? 'var(--pos-credit-text)' : 'var(--text-primary)' }}>
+                  {condition}
+                </strong>
+              </div>
+              <div className="flex-between">
+                <span style={{ color: 'var(--text-secondary)' }}>Fecha</span>
+                <span className="pos-num" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{entryDate}</span>
+              </div>
+              <div className="flex-between">
+                <span style={{ color: 'var(--text-secondary)' }}>Unidades a ingresar</span>
+                <strong className="pos-num" style={{ color: 'var(--accent-success)' }}>+{totalUnitsToAdd} uds.</strong>
+              </div>
+            </div>
+
+            <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border-light)', display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '0.85rem' }}>
+              <div className="flex-between">
+                <span style={{ color: 'var(--text-secondary)' }}>Subtotal mercancía</span>
+                <span className="pos-num" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{currency}{subtotalCost.toFixed(2)}</span>
+              </div>
+              {freightVal > 0 && (
+                <div className="flex-between">
+                  <span style={{ color: 'var(--text-secondary)' }}>Flete / Envío</span>
+                  <span className="pos-num" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{currency}{freightVal.toFixed(2)}</span>
+                </div>
+              )}
+              <div className="flex-between" style={{ paddingTop: '10px', borderTop: '1px solid var(--border-medium)', alignItems: 'baseline' }}>
+                <span style={{ fontSize: '0.96rem', fontWeight: 700, color: 'var(--text-primary)' }}>Costo Total</span>
+                <span className="pos-num" style={{ fontSize: '1.8rem', fontWeight: 800, color: 'var(--pos-accent-text)', lineHeight: 1.05 }}>
+                  {currency}{grandTotalCost.toFixed(2)}
+                </span>
+              </div>
+            </div>
+
+            <div style={{ padding: '12px 18px' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                <input
+                  type="checkbox"
+                  checked={generatePdf}
+                  onChange={(e) => setGeneratePdf(e.target.checked)}
+                />
+                <Printer size={14} /> Guardar comprobante PDF al registrar
+              </label>
+            </div>
+          </div>
+
+          <div style={{ padding: '14px 18px', borderTop: '1px solid var(--border-medium)', background: 'var(--pos-surface)' }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleSave}
+              disabled={isSaving || items.length === 0 || !resolvedSupplierName}
+              style={{ width: '100%', height: '44px', fontSize: '0.95rem', fontWeight: 800 }}
+            >
+              <Save size={16} /> {isSaving ? 'Registrando...' : 'Registrar Entrada'}
             </button>
           </div>
-        )}
-
+        </aside>
       </div>
     </div>
   );

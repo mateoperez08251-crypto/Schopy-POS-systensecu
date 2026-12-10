@@ -10,6 +10,7 @@ import {
   Download,
   Check,
   FolderOpen,
+  AlignLeft,
 } from 'lucide-react';
 import type { ExcelDeliveryMode, ExcelStyleMode } from '../../utils/excelExportPro';
 
@@ -74,9 +75,16 @@ const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
 
   const handleStyleChange = (next: ExcelStyleMode) => {
     setStyle(next);
-    if (next === 'completo') {
+    if (next === 'simple') {
+      setIncludeBarChart(false);
+      // Priorizar la tabla de detalle completa (Código, Nombre, Precio, Stock...) en modo Simple
+      const detailRep = reports.find((r) => r.id.includes('detalle') || r.id.includes('financiero'));
+      setSelectedIds(detailRep ? [detailRep.id] : [reports[0].id]);
+    } else if (next === 'completo') {
+      setIncludeBarChart(true);
       setSelectedIds(reports.map((r) => r.id));
     } else {
+      setIncludeBarChart(true);
       const execDefaults = reports.filter((r) => r.defaultExecutive !== false).map((r) => r.id);
       setSelectedIds(execDefaults.length > 0 ? execDefaults : reports.slice(0, 2).map((r) => r.id));
     }
@@ -130,9 +138,8 @@ const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
         {/* Header */}
         <div
           style={{
-            padding: '18px 24px',
-            borderBottom: '1px solid var(--border-medium)',
-            background: 'var(--bg-app)',
+            padding: '14px 20px',
+            borderBottom: '1px solid var(--border-light)',
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
@@ -157,7 +164,7 @@ const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
             <div>
               <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800 }}>{title}</h2>
               <p style={{ margin: '2px 0 0 0', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                {subtitle || 'Elige el estilo y los reportes que deseas exportar sin dibujos innecesarios'}
+                {subtitle || 'Selecciona el formato y las hojas a exportar'}
               </p>
             </div>
           </div>
@@ -172,20 +179,43 @@ const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
           </button>
         </div>
 
-        {/* Body */}
-        <div style={{ padding: '20px 24px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '18px' }}>
+        {/* Body unificado con líneas de separación */}
+        <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
           {/* 1. Forma del Excel */}
-          <div>
+          <div style={{ padding: '14px 20px', borderBottom: '1px solid var(--border-light)' }}>
             <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '8px' }}>
               1. Formato del Excel
             </label>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => handleStyleChange('simple')}
+                style={{
+                  textAlign: 'left',
+                  padding: '12px 12px',
+                  borderRadius: '12px',
+                  border: `2px solid ${style === 'simple' ? 'var(--accent-primary)' : 'var(--border-medium)'}`,
+                  background: style === 'simple' ? 'var(--accent-primary-light)' : 'var(--bg-app)',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '4px',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 800, fontSize: '0.84rem', color: style === 'simple' ? 'var(--accent-primary)' : 'var(--text-primary)' }}>
+                  <AlignLeft size={16} /> Simple
+                </div>
+                <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', lineHeight: 1.35 }}>
+                  Tabla plana sin colores ni gráficos, encabezados en fila 1 y todas las columnas.
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => handleStyleChange('ejecutivo')}
                 style={{
                   textAlign: 'left',
-                  padding: '12px 14px',
+                  padding: '12px 12px',
                   borderRadius: '12px',
                   border: `2px solid ${style === 'ejecutivo' ? 'var(--accent-primary)' : 'var(--border-medium)'}`,
                   background: style === 'ejecutivo' ? 'var(--accent-primary-light)' : 'var(--bg-app)',
@@ -195,11 +225,11 @@ const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
                   gap: '4px',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontWeight: 800, fontSize: '0.88rem', color: style === 'ejecutivo' ? 'var(--accent-primary)' : 'var(--text-primary)' }}>
-                  <BarChart3 size={17} /> Excel Ejecutivo
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 800, fontSize: '0.84rem', color: style === 'ejecutivo' ? 'var(--accent-primary)' : 'var(--text-primary)' }}>
+                  <BarChart3 size={16} /> Ejecutivo
                 </div>
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: 1.35 }}>
-                  Limpio y directo para gerencia: sin dibujos/pasteles, KPIs clave y 1 gráfica de barras sobria.
+                <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', lineHeight: 1.35 }}>
+                  Resumen gerencial con indicadores clave y gráfica de barras opcional.
                 </span>
               </button>
 
@@ -208,7 +238,7 @@ const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
                 onClick={() => handleStyleChange('completo')}
                 style={{
                   textAlign: 'left',
-                  padding: '12px 14px',
+                  padding: '12px 12px',
                   borderRadius: '12px',
                   border: `2px solid ${style === 'completo' ? 'var(--accent-primary)' : 'var(--border-medium)'}`,
                   background: style === 'completo' ? 'var(--accent-primary-light)' : 'var(--bg-app)',
@@ -218,18 +248,18 @@ const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
                   gap: '4px',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontWeight: 800, fontSize: '0.88rem', color: style === 'completo' ? 'var(--accent-primary)' : 'var(--text-primary)' }}>
-                  <Table2 size={17} /> Excel Completo
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 800, fontSize: '0.84rem', color: style === 'completo' ? 'var(--accent-primary)' : 'var(--text-primary)' }}>
+                  <Table2 size={16} /> Completo
                 </div>
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: 1.35 }}>
-                  Todas las columnas operativas/contables, precios, márgenes, NCF, alertas y fórmulas verificadas.
+                <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', lineHeight: 1.35 }}>
+                  Reporte detallado con todas las columnas operativas, alertas y totales.
                 </span>
               </button>
             </div>
           </div>
 
           {/* 2. Selección desglosable de reportes */}
-          <div>
+          <div style={{ padding: '14px 20px', borderBottom: '1px solid var(--border-light)' }}>
             <div className="flex-between" style={{ marginBottom: '8px' }}>
               <label style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
                 2. Elige qué reportes incluir ({selectedIds.length} de {reports.length})
@@ -254,18 +284,16 @@ const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
               </button>
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              {reports.map((rep) => {
+            <div style={{ display: 'flex', flexDirection: 'column' }}>
+              {reports.map((rep, idx) => {
                 const checked = selectedIds.includes(rep.id);
                 return (
                   <div
                     key={rep.id}
                     onClick={() => toggleReport(rep.id)}
                     style={{
-                      padding: '10px 14px',
-                      borderRadius: '10px',
-                      border: `1px solid ${checked ? 'var(--accent-primary)' : 'var(--border-medium)'}`,
-                      background: checked ? 'var(--accent-primary-light)' : 'var(--bg-app)',
+                      padding: '9px 4px',
+                      borderBottom: idx < reports.length - 1 ? '1px solid var(--border-light)' : 'none',
                       cursor: 'pointer',
                       display: 'flex',
                       alignItems: 'center',
@@ -301,18 +329,15 @@ const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
           {/* 3. Desglose de archivo y gráfica de barras */}
           <div
             style={{
-              padding: '14px',
-              borderRadius: '12px',
-              background: 'var(--bg-app)',
-              border: '1px solid var(--border-medium)',
+              padding: '14px 20px',
               display: 'flex',
               flexDirection: 'column',
-              gap: '12px',
+              gap: '10px',
             }}
           >
             <div>
               <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '6px' }}>
-                3. Entrega de archivos (se guardan en Documentos\SchopyPOS\Reportes_Excel)
+                3. Archivo de salida
               </label>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
                 <button
@@ -333,7 +358,7 @@ const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
                     gap: '6px',
                   }}
                 >
-                  <FileText size={15} /> Un solo libro Excel
+                  <FileText size={15} /> Un solo libro
                 </button>
                 <button
                   type="button"
@@ -353,29 +378,34 @@ const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
                     gap: '6px',
                   }}
                 >
-                  <Files size={15} /> Desglosar en Excels aparte
+                  <Files size={15} /> Archivos separados
                 </button>
               </div>
             </div>
 
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '0.82rem', fontWeight: 600, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={includeBarChart}
-                onChange={(e) => setIncludeBarChart(e.target.checked)}
-                style={{ width: '16px', height: '16px', accentColor: 'var(--accent-primary)' }}
-              />
-              Incluir 1 gráfica de barras sobria en la hoja de resumen (sin dibujos ni pasteles)
-            </label>
+            {style === 'simple' ? (
+              <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                Exportación en tabla plana sin rellenos ni gráficos.
+              </div>
+            ) : (
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '0.82rem', fontWeight: 600, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={includeBarChart}
+                  onChange={(e) => setIncludeBarChart(e.target.checked)}
+                  style={{ width: '16px', height: '16px', accentColor: 'var(--accent-primary)' }}
+                />
+                Incluir gráfica de barras en la hoja de resumen
+              </label>
+            )}
           </div>
         </div>
 
         {/* Footer */}
         <div
           style={{
-            padding: '14px 24px',
-            borderTop: '1px solid var(--border-medium)',
-            background: 'var(--bg-app)',
+            padding: '12px 20px',
+            borderTop: '1px solid var(--border-light)',
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
@@ -383,7 +413,7 @@ const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
           }}
         >
           <span style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-            <FolderOpen size={14} /> Visible en Explorador al finalizar
+            <FolderOpen size={14} /> Documentos\SchopyPOS\Reportes_Excel
           </span>
           <div style={{ display: 'flex', gap: '10px' }}>
             <button type="button" className="btn btn-outline" onClick={onClose} disabled={isExporting}>

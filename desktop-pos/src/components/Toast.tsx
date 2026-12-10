@@ -28,10 +28,10 @@ const Toast: React.FC<ToastProps> = ({ message, type = 'info', onClose, duration
   };
 
   const styles = {
-    success: { bg: '#F0FDF4', border: '#16A34A', text: '#166534', icon: <CheckCircle2 color="#16A34A" size={22} /> },
-    error: { bg: '#FEF2F2', border: '#DC2626', text: '#991B1B', icon: <AlertCircle color="#DC2626" size={22} /> },
-    warning: { bg: '#FFFBEB', border: '#D97706', text: '#92400E', icon: <AlertTriangle color="#D97706" size={22} /> },
-    info: { bg: '#EFF6FF', border: '#2563EB', text: '#1E40AF', icon: <Info color="#2563EB" size={22} /> },
+    success: { bg: 'var(--accent-success-light)', border: 'var(--accent-success)', text: 'var(--accent-success)', icon: <CheckCircle2 color="var(--accent-success)" size={20} /> },
+    error: { bg: 'var(--accent-danger-light)', border: 'var(--accent-danger)', text: 'var(--accent-danger)', icon: <AlertCircle color="var(--accent-danger)" size={20} /> },
+    warning: { bg: 'var(--accent-warning-light)', border: 'var(--accent-warning)', text: 'var(--accent-warning)', icon: <AlertTriangle color="var(--accent-warning)" size={20} /> },
+    info: { bg: 'var(--accent-primary-light)', border: 'var(--accent-primary)', text: 'var(--accent-primary)', icon: <Info color="var(--accent-primary)" size={20} /> },
   };
 
   const currentStyle = styles[type];
@@ -39,24 +39,24 @@ const Toast: React.FC<ToastProps> = ({ message, type = 'info', onClose, duration
   return (
     <div style={{
       display: 'flex',
-      alignItems: 'flex-start',
+      alignItems: 'center',
       gap: '12px',
-      padding: '16px 20px',
-      backgroundColor: currentStyle.bg,
-      borderLeft: `4px solid ${currentStyle.border}`,
-      borderRadius: '10px',
-      boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04)',
-      minWidth: '320px',
+      padding: '12px 16px',
+      backgroundColor: 'var(--bg-card)',
+      border: `1px solid ${currentStyle.border}`,
+      borderRadius: '8px',
+      boxShadow: 'var(--shadow-lg)',
+      minWidth: '300px',
       maxWidth: '450px',
       opacity: isVisible ? 1 : 0,
-      transform: isVisible ? 'translateY(0) scale(1)' : 'translateY(-15px) scale(0.95)',
-      transition: 'all 0.3s cubic-bezier(0.16, 1, 0.3, 1)',
+      transform: isVisible ? 'translateY(0)' : 'translateY(-8px)',
+      transition: 'opacity 160ms ease, transform 160ms ease',
       position: 'relative'
     }}>
-      <div style={{ flexShrink: 0, marginTop: '2px' }}>
+      <div style={{ flexShrink: 0, display: 'flex', alignItems: 'center' }}>
         {currentStyle.icon}
       </div>
-      <div style={{ flex: 1, color: currentStyle.text, fontSize: '0.95rem', fontWeight: 600, lineHeight: 1.4 }}>
+      <div style={{ flex: 1, color: 'var(--text-primary)', fontSize: '0.88rem', fontWeight: 600, lineHeight: 1.4 }}>
         {message}
       </div>
       <button 
@@ -66,20 +66,18 @@ const Toast: React.FC<ToastProps> = ({ message, type = 'info', onClose, duration
           border: 'none',
           padding: '4px',
           cursor: 'pointer',
-          color: currentStyle.text,
-          opacity: 0.6,
+          color: 'var(--text-secondary)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          transition: 'all 0.2s',
+          transition: 'color 150ms ease, background-color 150ms ease',
           borderRadius: '6px',
-          marginTop: '-2px',
           marginRight: '-4px'
         }}
-        onMouseEnter={(e) => { e.currentTarget.style.opacity = '1'; e.currentTarget.style.backgroundColor = 'rgba(0,0,0,0.06)'; }}
-        onMouseLeave={(e) => { e.currentTarget.style.opacity = '0.6'; e.currentTarget.style.backgroundColor = 'transparent'; }}
+        onMouseEnter={(e) => { e.currentTarget.style.color = 'var(--text-primary)'; e.currentTarget.style.backgroundColor = 'var(--bg-elevated)'; }}
+        onMouseLeave={(e) => { e.currentTarget.style.color = 'var(--text-secondary)'; e.currentTarget.style.backgroundColor = 'transparent'; }}
       >
-        <X size={18} />
+        <X size={16} />
       </button>
     </div>
   );

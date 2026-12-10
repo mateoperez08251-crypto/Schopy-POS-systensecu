@@ -83,11 +83,17 @@ const RestockModal: React.FC<RestockModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen, searchTerm, onClose]);
 
+  const getMinStock = (product: any) => {
+    const raw = product?.minStock;
+    if (raw === '' || raw === null || raw === undefined) return 1;
+    return Math.max(0, Number(raw) || 0);
+  };
+
   const getSuggestedQuantity = (product: any) => {
-    const stock = Number(product.stock) || 0;
-    const minStock = Number(product.minStock) || 5;
-    if (stock <= 0) return Math.max(minStock * 2, 5);
-    if (stock <= minStock) return Math.max(minStock * 2 - stock, minStock - stock, 1);
+    const stock = Math.max(0, Number(product.stock) || 0);
+    const minStock = getMinStock(product);
+    if (stock <= 0) return Math.max(minStock, 1);
+    if (minStock > 0 && stock < minStock) return Math.max(1, Math.round(minStock - stock));
     return Math.max(minStock, 1);
   };
 
@@ -98,11 +104,11 @@ const RestockModal: React.FC<RestockModalProps> = ({
 
   const isIncluded = (product: any) => {
     if (excludedIds[product.id] !== undefined) return !excludedIds[product.id];
-    // En modo "all", por defecto marcar solo los que tienen stock bajo; si está en low/out, marcar todos
+    // En modo "all", por defecto marcar solo agotados o los que están estrictamente bajo su stock mínimo
     if (filterMode === 'all') {
-      const stock = Number(product.stock) || 0;
-      const minStock = Number(product.minStock) || 0;
-      return stock <= minStock;
+      const stock = Math.max(0, Number(product.stock) || 0);
+      const minStock = getMinStock(product);
+      return stock <= 0 || (minStock > 0 && stock < minStock);
     }
     return true;
   };
@@ -153,10 +159,10 @@ const RestockModal: React.FC<RestockModalProps> = ({
     }
 
     inventory.forEach((product) => {
-      const stock = Number(product.stock) || 0;
-      const minStock = Number(product.minStock) || 0;
+      const stock = Math.max(0, Number(product.stock) || 0);
+      const minStock = getMinStock(product);
       const isOut = stock <= 0;
-      const isLow = stock <= minStock;
+      const isLow = isOut || (minStock > 0 && stock < minStock);
 
       if (filterMode === 'out' && !isOut) return;
       if (filterMode === 'low' && !isLow) return;
@@ -353,10 +359,10 @@ const RestockModal: React.FC<RestockModalProps> = ({
         >
           <div>
             <h2 style={{ margin: 0, fontSize: '1.22rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <PackageSearch size={23} color="var(--accent-primary)" /> Planificador de Pedidos a Proveedores
+              <PackageSearch size={23} color="var(--accent-primary)" /> Planificador de Compras
             </h2>
             <p style={{ margin: '3px 0 0 0', fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
-              Busca proveedores por <strong>Nombre o RNC</strong>, ajusta cantidades, genera entradas o exporta órdenes de compra.
+              Consulta proveedores por nombre o RNC y prepara órdenes de reposición
             </p>
           </div>
           <button
@@ -406,7 +412,7 @@ const RestockModal: React.FC<RestockModalProps> = ({
                 type="text"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Buscar proveedor por Nombre o RNC, contacto o producto..."
+                placeholder="Buscar proveedor (nombre o RNC) o producto..."
                 style={{
                   flex: 1,
                   background: 'transparent',

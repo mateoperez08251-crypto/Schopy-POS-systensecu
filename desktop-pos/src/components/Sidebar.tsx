@@ -1,11 +1,11 @@
 import React, { useState } from 'react';
 import { createPortal } from 'react-dom';
-import { NavLink, useNavigate } from 'react-router-dom';
+import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { 
   LayoutDashboard, ShoppingBag, Package, Calendar as CalendarIcon, 
   BarChart2, ShieldAlert, MoreHorizontal, Settings, HelpCircle, 
   ArrowUpRight, LogOut, Menu, X, Truck, Users, Wallet, Wrench, Cloud,
-  AlertTriangle, Barcode, Smartphone
+  AlertTriangle, Barcode, Smartphone, CreditCard
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useBusiness } from '../context/BusinessContext';
@@ -14,13 +14,20 @@ import { SidebarPineSprig, SidebarSnowDrift } from '../theme/SidebarFestiveDecor
 import { useT } from '../i18n/LanguageContext';
 import { version } from '../../package.json';
 
-const Sidebar = ({ onOpenRestockModal }: { onOpenRestockModal?: () => void }) => {
+const Sidebar = ({
+  onOpenRestockModal,
+  pendingCreditCount = 0,
+}: {
+  onOpenRestockModal?: () => void;
+  pendingCreditCount?: number;
+}) => {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const { logout, userData, hasPremium } = useAuth();
   const { hasFeature } = useBusiness();
   const { logoSrc, isChristmas } = useSeasonalTheme();
   const t = useT();
   const navigate = useNavigate();
+  const location = useLocation();
   const [pendingNavigation, setPendingNavigation] = useState<string | null>(null);
 
   React.useEffect(() => {
@@ -67,6 +74,7 @@ const Sidebar = ({ onOpenRestockModal }: { onOpenRestockModal?: () => void }) =>
       subItems: [
         { label: t('nav.pos'), path: '/pos', guide: 'nav-pos' },
         ...(hasPremium('voucherNCF') ? [{ label: t('nav.voucherPos'), path: '/voucher-pos', guide: 'nav-voucher-pos' }] : []),
+        { label: 'Cotizaciones', path: '/quotes' },
         { label: t('nav.history'), path: '/sales-history', guide: 'nav-sales-history' }
       ]
     },
@@ -79,8 +87,8 @@ const Sidebar = ({ onOpenRestockModal }: { onOpenRestockModal?: () => void }) =>
       path: '/inventory',
       guide: 'nav-inventory',
       subItems: [
-        { label: 'Catálogo (A-Z)', path: '/inventory' },
-        { label: 'Consulta y Conteo', path: '/inventory-lookup' },
+        { label: 'Productos', path: '/inventory' },
+        { label: 'Consulta de Inventario', path: '/inventory-lookup' },
         { label: t('nav.barcodes'), path: '/barcode-generator', guide: 'nav-barcodes' },
       ],
     },
@@ -92,11 +100,22 @@ const Sidebar = ({ onOpenRestockModal }: { onOpenRestockModal?: () => void }) =>
       guide: 'nav-suppliers',
       subItems: [
         { label: t('nav.directory'), path: '/suppliers' },
+        { label: 'Nueva Entrada', path: '/receivings/new' },
         { label: t('nav.receivings'), path: '/receivings' },
         { label: t('nav.restock'), action: 'restock' }
       ]
     },
-    { icon: Users, label: t('nav.customers'), key: 'customers', path: '/customers', guide: 'nav-customers' },
+    {
+      icon: Users,
+      label: t('nav.customers'),
+      key: 'customers',
+      path: '/customers',
+      guide: 'nav-customers',
+      subItems: [
+        { label: 'Directorio de Clientes', path: '/customers' },
+        { label: 'Cuentas por Cobrar', path: '/credit-accounts', badge: pendingCreditCount }
+      ]
+    },
     { icon: Wrench, label: t('nav.mechanics'), key: 'mechanics', path: '/mechanics-dashboard', feature: 'mechanics' as const },
     ...(hasPremium('multiCashier') ? [{ icon: ShieldAlert, label: t('nav.staff'), key: 'staff', path: '/staff', guide: 'nav-staff' }] : []),
     ...(hasPremium('cloudBackup') ? [{ icon: Cloud, label: t('nav.backup'), key: 'backup', path: '/backup', guide: 'nav-backup' }] : []),
@@ -104,6 +123,14 @@ const Sidebar = ({ onOpenRestockModal }: { onOpenRestockModal?: () => void }) =>
   ].filter(item => !item.feature || hasFeature(item.feature));
 
   const [expandedMenu, setExpandedMenu] = useState<string | null>('sales');
+
+  React.useEffect(() => {
+    const p = location.pathname;
+    if (p === '/customers' || p === '/credit-accounts') setExpandedMenu('customers');
+    else if (p === '/inventory' || p === '/inventory-lookup' || p === '/barcode-generator') setExpandedMenu('inventory');
+    else if (p === '/suppliers' || p.startsWith('/receivings')) setExpandedMenu('suppliers');
+    else if (p === '/pos' || p === '/voucher-pos' || p === '/quotes' || p === '/sales-history') setExpandedMenu('sales');
+  }, [location.pathname]);
 
   return (
     <aside className="sidebar" style={{ 
@@ -226,25 +253,34 @@ const Sidebar = ({ onOpenRestockModal }: { onOpenRestockModal?: () => void }) =>
                   sub.action ? (
                     <button
                       key={sub.label}
+                      type="button"
                       onClick={() => {
                         if (sub.action === 'restock' && onOpenRestockModal) onOpenRestockModal();
                       }}
                       className="nav-item"
-                      style={{ background: 'none', border: 'none', width: '100%', textAlign: 'left', cursor: 'pointer', padding: '8px 12px', fontSize: '0.85rem', color: 'var(--text-primary)' }}
+                      style={{ background: 'none', border: 'none', width: '100%', textAlign: 'left', cursor: 'pointer', padding: '8px 12px', fontSize: '0.85rem', color: 'var(--text-primary)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}
                     >
-                      {sub.label}
+                      <span>{sub.label}</span>
                     </button>
                   ) : (
                     <NavLink
                       key={sub.label}
                       data-guide={sub.guide}
                       to={sub.path!}
+                      end
                       onClick={(e) => handleLinkClick(e, sub.path!)}
                       className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
-                      style={{ textDecoration: 'none', padding: '8px 12px', fontSize: '0.85rem' }}
+                      style={{ textDecoration: 'none', padding: '8px 12px', fontSize: '0.85rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}
                     >
-                      <div style={{ width: '6px', height: '6px', borderRadius: '50%', background: 'currentColor', marginRight: '8px' }} />
-                      {sub.label}
+                      <span style={{ display: 'inline-flex', alignItems: 'center' }}>
+                        <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: 'currentColor', marginRight: '8px', flexShrink: 0 }} />
+                        {sub.label}
+                      </span>
+                      {sub.badge > 0 && (
+                        <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '1px 6px', borderRadius: '4px', background: 'var(--accent-warning-light)', color: 'var(--accent-warning)', fontVariantNumeric: 'tabular-nums' }}>
+                          {sub.badge}
+                        </span>
+                      )}
                     </NavLink>
                   )
                 ))}

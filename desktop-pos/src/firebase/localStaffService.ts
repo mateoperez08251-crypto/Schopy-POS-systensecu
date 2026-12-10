@@ -1,55 +1,57 @@
-import { db } from './config';
-import { collection, query, where, onSnapshot, doc, setDoc, updateDoc, deleteDoc, getDocs } from 'firebase/firestore';
+import {
+  deleteCollectionRecord,
+  subscribeToCollection,
+  upsertCollectionRecord,
+} from '../services/repository';
 
 const COLLECTION_NAME = 'staff';
 
 export const subscribeToStaffLocal = (companyId: string, callback: (data: any[]) => void) => {
-  const q = query(collection(db, COLLECTION_NAME), where('companyId', '==', companyId));
-  
-  return onSnapshot(q, (snapshot) => {
-    const items = snapshot.docs.map(d => ({
-      id: d.id,
-      ...d.data()
-    }));
-    callback(items);
-  }, (error) => {
-    console.error("Error subscribing to staff:", error);
-  });
+  return subscribeToCollection<any>(COLLECTION_NAME, companyId, callback);
 };
 
-export const getStaffByPin = (pin: string): any | undefined => {
-  // This is now handled by AuthContext using staffList
+export const getStaffByPin = (_pin: string): any | undefined => {
   return undefined;
 };
 
 export const getAllStaffLocal = (): any[] => {
-  // This is now handled by AuthContext using staffList
   return [];
 };
 
 export const addStaffLocal = async (companyId: string, staffData: any) => {
-  const newId = Date.now().toString() + Math.random().toString(36).substr(2, 9);
-  const docRef = doc(db, COLLECTION_NAME, newId);
-  await setDoc(docRef, {
+  const newId = Date.now().toString() + Math.random().toString(36).slice(2, 11);
+  const fullItem = {
     ...staffData,
-    companyId,
-    createdAt: new Date().toISOString()
+    id: newId,
+    companyId: companyId || 'local',
+    createdAt: new Date().toISOString(),
+  };
+  await upsertCollectionRecord(COLLECTION_NAME, fullItem, {
+    errorLabel: 'No se pudo conectar con la PC Principal por LAN para guardar el usuario.',
   });
   return newId;
 };
 
 export const updateStaffLocal = async (id: string, staffData: any) => {
-  const { id: _, createdAt, companyId, ...updateData } = staffData;
-  const docRef = doc(db, COLLECTION_NAME, id);
-  await updateDoc(docRef, updateData);
+  const { id: _id, createdAt: _createdAt, companyId: _companyId, ...updateData } = staffData;
+  await upsertCollectionRecord(
+    COLLECTION_NAME,
+    { id, ...updateData },
+    {
+      isPartialUpdate: true,
+      errorLabel: 'No se pudo conectar con la PC Principal por LAN para actualizar el usuario.',
+    }
+  );
 };
 
 export const deleteStaffLocal = async (id: string) => {
-  const docRef = doc(db, COLLECTION_NAME, id);
-  await deleteDoc(docRef);
+  await deleteCollectionRecord(
+    COLLECTION_NAME,
+    id,
+    'No se pudo conectar con la PC Principal por LAN para eliminar el usuario.'
+  );
 };
 
 export const hasAdminLocal = (): boolean => {
-  // This is now handled by AuthContext
   return false;
 };

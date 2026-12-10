@@ -1,4 +1,4 @@
-import { Car, Pill, Shirt, ShoppingBasket, Smartphone, Store } from 'lucide-react';
+import { Car, Hammer, Pill, Shirt, ShoppingBasket, Smartphone, Store } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
 /**
@@ -9,9 +9,45 @@ import type { LucideIcon } from 'lucide-react';
  * - Tipo nuevo: añade su id a `BusinessTypeId` y su entrada en `BUSINESS_TYPES`;
  *   aparece solo en la pantalla inicial y en Configuración.
  */
-export type BusinessFeature = 'mechanics' | 'cellphoneRepairs';
+export type BusinessFeature =
+  | 'mechanics'
+  | 'cellphoneRepairs'
+  | 'vehicleCompatibility'
+  | 'imeiWarranty'
+  | 'expirationBatch'
+  | 'pharmacyRx'
+  | 'apparelVariants'
+  | 'fractionalUnits'
+  | 'delivery'
+  | 'quotes';
 
-export type BusinessTypeId = 'repuestos' | 'celulares' | 'farmacia' | 'ropa' | 'colmado' | 'general';
+export type BusinessTypeId =
+  | 'repuestos'
+  | 'celulares'
+  | 'farmacia'
+  | 'ropa'
+  | 'colmado'
+  | 'ferreteria'
+  | 'general';
+
+export const UNIT_OF_MEASURE_OPTIONS = [
+  { value: 'Unidad', label: 'Unidad (und)', fractional: false },
+  { value: 'lb', label: 'Libra (lb)', fractional: true },
+  { value: 'kg', label: 'Kilogramo (kg)', fractional: true },
+  { value: 'oz', label: 'Onza (oz)', fractional: true },
+  { value: 'm', label: 'Metro (m)', fractional: true },
+  { value: 'L', label: 'Litro (L)', fractional: true },
+  { value: 'gal', label: 'Galón (gal)', fractional: true },
+  { value: 'Saco', label: 'Saco', fractional: false },
+  { value: 'Paquete', label: 'Paquete', fractional: false },
+  { value: 'Caja', label: 'Caja', fractional: false },
+] as const;
+
+export const isFractionalUnit = (unit?: string): boolean => {
+  const clean = String(unit || '').trim().toLowerCase();
+  if (!clean) return false;
+  return UNIT_OF_MEASURE_OPTIONS.some((u) => u.fractional && u.value.toLowerCase() === clean);
+};
 
 export interface BusinessTypeConfig {
   id: BusinessTypeId;
@@ -34,9 +70,9 @@ export const BUSINESS_TYPES: Record<BusinessTypeId, BusinessTypeConfig> = {
   repuestos: {
     id: 'repuestos',
     label: 'Repuestos y Taller',
-    description: 'Piezas de vehículos, con mecánicos, comisiones y su panel de rendimiento.',
+    description: 'Piezas de vehículos con mecánicos, compatibilidad por modelo, placa y cotizaciones.',
     icon: Car,
-    features: ['mechanics'],
+    features: ['mechanics', 'vehicleCompatibility', 'quotes'],
     labels: {
       product: 'Repuesto',
       productExample: 'Pastillas de Freno Cerámicas',
@@ -54,9 +90,9 @@ export const BUSINESS_TYPES: Record<BusinessTypeId, BusinessTypeConfig> = {
   celulares: {
     id: 'celulares',
     label: 'Tienda de Celulares y Servicio Técnico',
-    description: 'Venta de celulares y accesorios, con reparación de equipos, tickets y códigos de barra.',
+    description: 'Venta de celulares y accesorios con IMEI, garantía, órdenes de reparación y cotizaciones.',
     icon: Smartphone,
-    features: ['cellphoneRepairs'],
+    features: ['cellphoneRepairs', 'imeiWarranty', 'quotes'],
     labels: {
       product: 'Artículo',
       productExample: 'Cargador USB-C 20W',
@@ -75,9 +111,9 @@ export const BUSINESS_TYPES: Record<BusinessTypeId, BusinessTypeConfig> = {
   farmacia: {
     id: 'farmacia',
     label: 'Farmacia',
-    description: 'Medicamentos y productos de salud y cuidado personal.',
+    description: 'Medicamentos con control de vencimiento, lote, principio activo y receta médica.',
     icon: Pill,
-    features: [],
+    features: ['expirationBatch', 'pharmacyRx'],
     labels: {
       product: 'Producto',
       productExample: 'Acetaminofén 500 mg',
@@ -92,10 +128,10 @@ export const BUSINESS_TYPES: Record<BusinessTypeId, BusinessTypeConfig> = {
   },
   ropa: {
     id: 'ropa',
-    label: 'Tienda de Ropa',
-    description: 'Prendas, calzado y accesorios de moda.',
+    label: 'Tienda de Ropa y Calzado',
+    description: 'Prendas y calzado con control por talla, color, marca y cotizaciones.',
     icon: Shirt,
-    features: [],
+    features: ['apparelVariants', 'quotes'],
     labels: {
       product: 'Prenda',
       productExample: 'Camisa de Algodón Azul',
@@ -109,10 +145,10 @@ export const BUSINESS_TYPES: Record<BusinessTypeId, BusinessTypeConfig> = {
   },
   colmado: {
     id: 'colmado',
-    label: 'Colmado',
-    description: 'Alimentos, bebidas y artículos del hogar.',
+    label: 'Colmado y Minimarket',
+    description: 'Alimentos y bebidas con venta fraccionada por peso, vencimiento y delivery.',
     icon: ShoppingBasket,
-    features: [],
+    features: ['fractionalUnits', 'expirationBatch', 'delivery'],
     labels: {
       product: 'Producto',
       productExample: 'Arroz Selecto 5 lb',
@@ -126,12 +162,32 @@ export const BUSINESS_TYPES: Record<BusinessTypeId, BusinessTypeConfig> = {
       { category: 'Limpieza', keywords: ['jabon', 'detergente', 'cloro', 'suavizante'] },
     ],
   },
+  ferreteria: {
+    id: 'ferreteria',
+    label: 'Ferretería y Materiales',
+    description: 'Herramientas, plomería y construcción con venta por metro/peso, flete y cotizaciones.',
+    icon: Hammer,
+    features: ['fractionalUnits', 'delivery', 'quotes'],
+    labels: {
+      product: 'Material',
+      productExample: 'Cemento Gris 42.5 kg',
+      wholesalePrice: 'Contratistas / Mayorista',
+    },
+    defaultCategories: ['Herramientas', 'Plomería', 'Electricidad', 'Pinturas', 'Tornillería', 'Construcción', 'Cerrajería', 'Otros'],
+    categoryHints: [
+      { category: 'Plomería', keywords: ['tubo', 'pvc', 'llave', 'codo', 'valvula', 'grifo'] },
+      { category: 'Electricidad', keywords: ['cable', 'breaker', 'tomacorriente', 'bombillo', 'interruptor'] },
+      { category: 'Pinturas', keywords: ['pintura', 'brocha', 'rodillo', 'thinner', 'esmalte'] },
+      { category: 'Tornillería', keywords: ['tornillo', 'clavo', 'tuerca', 'arandela', 'perno'] },
+      { category: 'Construcción', keywords: ['cemento', 'varilla', 'block', 'arena', 'grava'] },
+    ],
+  },
   general: {
     id: 'general',
-    label: 'Otro Tipo de Negocio',
-    description: 'Ferreterías, librerías y cualquier otro comercio.',
+    label: 'Comercio General',
+    description: 'Librerías, distribuidoras y otros comercios con unidades de medida y cotizaciones.',
     icon: Store,
-    features: [],
+    features: ['fractionalUnits', 'quotes'],
     labels: {
       product: 'Producto',
       productExample: 'Nombre del producto',

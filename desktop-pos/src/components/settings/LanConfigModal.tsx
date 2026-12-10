@@ -66,10 +66,10 @@ const LanConfigModal: React.FC<LanConfigModalProps> = ({ isOpen, onClose }) => {
             <Server size={20} color="var(--accent-primary)" />
             <div>
               <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 800 }}>
-                Configurar Conexión LAN entre PCs (IP) y Carpeta de Datos
+                Red Local (LAN) y Almacenamiento
               </h2>
               <p style={{ margin: '2px 0 0 0', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                Conecta varias cajas en tu red local usando una PC Principal + respaldo automático en Firebase
+                Configuración de equipo principal, cajas en red local y respaldo en la nube
               </p>
             </div>
           </div>
@@ -84,8 +84,8 @@ const LanConfigModal: React.FC<LanConfigModalProps> = ({ isOpen, onClose }) => {
           </button>
         </div>
 
-        <div style={{ padding: '18px 22px', overflowY: 'auto', flex: 1 }}>
-          <LanDataConfigCard compact />
+        <div style={{ overflowY: 'auto', flex: 1 }}>
+          <LanDataConfigCard compact embedded />
         </div>
       </div>
     </div>,

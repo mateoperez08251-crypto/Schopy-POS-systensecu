@@ -182,7 +182,13 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [inventory, selectedId, searchTerm, notFoundBarcode, stockFilter, categoryFilter, supplierFilter, showToast]);
 
-  // Filtrado y ordenamiento (siempre A-Z por defecto)
+  const getMinStock = (p: any): number => {
+    const raw = p?.minStock;
+    if (raw === '' || raw === null || raw === undefined) return 1;
+    return Math.max(0, Number(raw) || 0);
+  };
+
+  // Filtrado y ordenamiento (A-Z para explorar el catálogo; por relevancia al buscar)
   const filteredProducts = useMemo(() => {
     let list = [...inventory];
 
@@ -193,19 +199,27 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
       list = list.filter((p) => String(p.supplier || '').trim() === supplierFilter);
     }
     if (stockFilter === 'out') {
-      list = list.filter((p) => (Number(p.stock) || 0) <= 0);
+      list = list.filter((p) => Math.max(0, Number(p.stock) || 0) <= 0);
     } else if (stockFilter === 'low') {
       list = list.filter((p) => {
-        const s = Number(p.stock) || 0;
-        const m = Number(p.minStock) || 5;
-        return s > 0 && s <= m;
+        const s = Math.max(0, Number(p.stock) || 0);
+        const m = getMinStock(p);
+        return s > 0 && m > 0 && s < m;
       });
     } else if (stockFilter === 'ok') {
-      list = list.filter((p) => (Number(p.stock) || 0) > (Number(p.minStock) || 5));
+      list = list.filter((p) => {
+        const s = Math.max(0, Number(p.stock) || 0);
+        const m = getMinStock(p);
+        return s > 0 && s >= m;
+      });
     }
 
-    if (searchTerm.trim()) {
+    const hasSearch = searchTerm.trim().length > 0;
+    if (hasSearch) {
       list = smartSearch(list, searchTerm, ['name', 'code', 'referenceCode', 'supplier', 'category', 'location']);
+      if (sortBy === 'name-asc') {
+        return list;
+      }
     }
 
     list.sort((a, b) => {
@@ -219,9 +233,9 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
         case 'date-asc':
           return getTimestamp(a) - getTimestamp(b) || cmpName(a, b);
         case 'stock-asc':
-          return (Number(a.stock) || 0) - (Number(b.stock) || 0) || cmpName(a, b);
+          return Math.max(0, Number(a.stock) || 0) - Math.max(0, Number(b.stock) || 0) || cmpName(a, b);
         case 'stock-desc':
-          return (Number(b.stock) || 0) - (Number(a.stock) || 0) || cmpName(a, b);
+          return Math.max(0, Number(b.stock) || 0) - Math.max(0, Number(a.stock) || 0) || cmpName(a, b);
         case 'price-asc':
           return (Number(a.price) || 0) - (Number(b.price) || 0) || cmpName(a, b);
         case 'price-desc':
@@ -246,11 +260,11 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
     let low = 0;
     let units = 0;
     inventory.forEach((p) => {
-      const s = Number(p.stock) || 0;
-      const m = Number(p.minStock) || 5;
-      units += Math.max(0, s);
+      const s = Math.max(0, Number(p.stock) || 0);
+      const m = getMinStock(p);
+      units += s;
       if (s <= 0) out++;
-      else if (s <= m) low++;
+      else if (m > 0 && s < m) low++;
     });
     return { total: inventory.length, out, low, units };
   }, [inventory]);
@@ -334,16 +348,16 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
       <div className="flex-between" style={{ flexWrap: 'wrap', gap: '12px' }}>
         <div>
           <h1 style={{ fontSize: '1.6rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '10px', margin: 0 }}>
-            <ScanSearch size={26} color="var(--accent-primary)" /> Consulta Rápida y Conteo de Inventario
+            <ScanSearch size={26} color="var(--accent-primary)" /> Consulta de Inventario
           </h1>
           <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', margin: '4px 0 0 0' }}>
-            Escanea códigos de barras 1D, QR con nombre o busca por ubicación/suplidor. Presiona <strong>ESC</strong> para volver y buscar otro artículo.
+            Búsqueda rápida de artículos, consulta de precios y ajuste físico de existencias
           </p>
         </div>
 
         <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
           <button className="btn btn-outline" onClick={() => navigate('/inventory')} style={{ fontWeight: 600 }}>
-            <Package size={16} /> Ir al Catálogo Completo
+            <Package size={16} /> Catálogo
           </button>
           <button
             className="btn btn-primary"
@@ -405,7 +419,7 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
               setNotFoundBarcode(null);
             }}
             onKeyDown={handleSearchKeyDown}
-            placeholder="Escanea código de barras, QR o escribe nombre, referencia, ubicación..."
+            placeholder="Buscar por código, nombre, referencia o ubicación..."
             style={{
               flex: 1,
               background: 'transparent',
@@ -496,15 +510,15 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
               cursor: 'pointer',
             }}
           >
-            <option value="name-asc">Alfabético (A → Z)</option>
-            <option value="name-desc">Alfabético (Z → A)</option>
-            <option value="date-desc">Fecha (Más recientes)</option>
-            <option value="date-asc">Fecha (Más antiguos)</option>
-            <option value="stock-asc">Stock (Menor → Mayor)</option>
-            <option value="stock-desc">Stock (Mayor → Menor)</option>
-            <option value="price-asc">Precio (Menor → Mayor)</option>
-            <option value="price-desc">Precio (Mayor → Menor)</option>
-            <option value="location-asc">Ubicación (A → Z)</option>
+            <option value="name-asc">Nombre (A-Z)</option>
+            <option value="name-desc">Nombre (Z-A)</option>
+            <option value="date-desc">Más recientes</option>
+            <option value="date-asc">Más antiguos</option>
+            <option value="stock-asc">Menor stock</option>
+            <option value="stock-desc">Mayor stock</option>
+            <option value="price-asc">Menor precio</option>
+            <option value="price-desc">Mayor precio</option>
+            <option value="location-asc">Ubicación</option>
           </select>
         </div>
       </div>
@@ -651,7 +665,7 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
             <div className="flex-between" style={{ alignItems: 'flex-start', gap: '10px' }}>
               <div>
                 <span style={{ fontSize: '0.72rem', fontWeight: 800, textTransform: 'uppercase', color: 'var(--accent-primary)', letterSpacing: '0.05em' }}>
-                  Ficha de Consulta Rápida
+                  Detalle del Producto
                 </span>
                 <h2 style={{ margin: '4px 0 0 0', fontSize: '1.2rem', fontWeight: 800 }}>{selectedProduct.name}</h2>
               </div>
@@ -726,7 +740,7 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
             <div style={{ padding: '16px', borderRadius: '12px', border: '1px solid var(--accent-primary)', background: 'var(--bg-app)', display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div className="flex-between">
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 800, fontSize: '0.92rem' }}>
-                  <ClipboardCheck size={18} color="var(--accent-primary)" /> Conteo Físico de Stock
+                  <ClipboardCheck size={18} color="var(--accent-primary)" /> Ajuste de Inventario Físico
                 </div>
                 <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
                   Sistema: <strong>{Number(selectedProduct.stock) || 0}</strong> · Mín: <strong>{Number(selectedProduct.minStock) || 0}</strong>

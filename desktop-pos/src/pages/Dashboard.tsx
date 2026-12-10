@@ -27,20 +27,20 @@ import {
 const DASHBOARD_EXCEL_REPORTS: ExcelReportOption[] = [
   {
     id: 'dash_resumen',
-    label: 'Resumen Ejecutivo y KPIs',
-    description: 'Facturas, ingresos totales, subtotal neto, ITBIS, costos, ganancia neta, crédito pendiente y gráfica de barras.',
+    label: 'Resumen Ejecutivo',
+    description: 'Indicadores financieros, ingresos, costos, utilidad neta y saldo a crédito.',
     defaultExecutive: true,
   },
   {
     id: 'dash_financiero',
-    label: 'Estado Financiero por Período',
-    description: 'Desglose mensual/periódico con ingresos, costos, ganancia neta y margen porcentual real (sin recortes).',
+    label: 'Estado Financiero',
+    description: 'Desglose por período con ingresos, impuestos, costos, utilidad y margen.',
     defaultExecutive: true,
   },
   {
     id: 'dash_productos_pagos',
-    label: 'Top Productos y Métodos de Pago',
-    description: 'Ranking de productos más vendidos (con descuentos aplicados) y distribución por método de pago.',
+    label: 'Productos y Clientes',
+    description: 'Productos más vendidos y clientes principales del período.',
     defaultExecutive: false,
   },
 ];
@@ -100,7 +100,8 @@ const Dashboard = () => {
         }
       );
       const countFiles = res.files.length;
-      const modeLabel = excelConfig.style === 'ejecutivo' ? 'Ejecutivo' : 'Completo';
+      const modeLabel =
+        excelConfig.style === 'simple' ? 'Simple' : excelConfig.style === 'ejecutivo' ? 'Ejecutivo' : 'Completo';
       showToast(
         countFiles > 1 ? `${countFiles} archivos Excel generados` : `Excel ${modeLabel} generado`,
         countFiles > 1
@@ -748,8 +749,8 @@ const Dashboard = () => {
       <ExcelExportModal
         isOpen={isExcelModalOpen}
         onClose={() => setIsExcelModalOpen(false)}
-        title="Exportar Reporte Financiero a Excel"
-        subtitle={`Período activo: ${getPeriodLabel()} · Cálculos verificados sin ITBIS en ganancia neta`}
+        title="Exportar Reporte Financiero"
+        subtitle={`Período: ${getPeriodLabel()}`}
         reports={DASHBOARD_EXCEL_REPORTS}
         isExporting={isExportingExcel}
         onConfirm={handleConfirmExportExcel}

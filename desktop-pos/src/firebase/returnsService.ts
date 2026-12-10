@@ -1,35 +1,33 @@
-import { db } from './config';
-import { collection, query, where, onSnapshot, doc, setDoc, deleteDoc } from 'firebase/firestore';
+import {
+  deleteCollectionRecord,
+  subscribeToCollection,
+  upsertCollectionRecord,
+} from '../services/repository';
 
 const COLLECTION_NAME = 'returns';
 
 export const subscribeToReturns = (companyId: string, callback: (data: any[]) => void) => {
-  const q = query(collection(db, COLLECTION_NAME), where('companyId', '==', companyId));
-  
-  return onSnapshot(q, (snapshot) => {
-    const items = snapshot.docs.map(d => ({
-      id: d.id,
-      ...d.data()
-    }));
-    callback(items);
-  }, (error) => {
-    console.error("Error subscribing to returns:", error);
-  });
+  return subscribeToCollection<any>(COLLECTION_NAME, companyId, callback);
 };
 
 export const addReturn = async (companyId: string, returnData: any) => {
-  const newId = Date.now().toString() + Math.random().toString(36).substr(2, 9);
-  const docRef = doc(db, COLLECTION_NAME, newId);
-  await setDoc(docRef, {
+  const newId = Date.now().toString() + Math.random().toString(36).slice(2, 11);
+  const fullItem = {
     ...returnData,
     id: newId,
-    companyId,
-    createdAt: new Date().toISOString()
+    companyId: companyId || 'local',
+    createdAt: new Date().toISOString(),
+  };
+  await upsertCollectionRecord(COLLECTION_NAME, fullItem, {
+    errorLabel: 'No se pudo conectar con la PC Principal por LAN para registrar la devolución.',
   });
   return newId;
 };
 
 export const deleteReturn = async (id: string) => {
-  const docRef = doc(db, COLLECTION_NAME, id);
-  await deleteDoc(docRef);
+  await deleteCollectionRecord(
+    COLLECTION_NAME,
+    id,
+    'No se pudo conectar con la PC Principal por LAN para eliminar la devolución.'
+  );
 };

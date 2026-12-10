@@ -97,7 +97,7 @@ const Suppliers: React.FC<SuppliersProps> = ({
 
   const handleAddSupplier = async (data: any) => {
     try {
-      if (editingSupplier && editingSupplier.id) {
+      if (editingSupplier && editingSupplier.id && !editingSupplier.isFromInventory) {
         await updateSupplier(editingSupplier.id, data);
         if (showToast) showToast('Proveedor actualizado exitosamente', 'success');
       } else {
@@ -112,7 +112,14 @@ const Suppliers: React.FC<SuppliersProps> = ({
           pendingBalance: 0
         };
         await addSupplier(effectiveCompanyId, newSupplier);
-        if (showToast) showToast('Proveedor agregado exitosamente', 'success');
+        if (showToast) {
+          showToast(
+            editingSupplier?.isFromInventory
+              ? 'Ficha de proveedor guardada en el directorio'
+              : 'Proveedor agregado exitosamente',
+            'success'
+          );
+        }
       }
       setIsModalOpen(false);
       setEditingSupplier(null);
@@ -175,7 +182,7 @@ const Suppliers: React.FC<SuppliersProps> = ({
           <h1 style={{ fontSize: '1.75rem', fontWeight: 800, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '12px' }}>
             <Truck size={28} color="var(--accent-primary)" /> Directorio de Proveedores
           </h1>
-          <p style={{ color: 'var(--text-secondary)', marginTop: '4px' }}>Gestiona empresas, busca por Nombre o RNC y planifica pedidos según stock bajo</p>
+          <p style={{ color: 'var(--text-secondary)', marginTop: '4px' }}>Administra tus proveedores, consulta por nombre o RNC y planifica compras</p>
         </div>
         <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
           {onOpenRestockForSupplier && (
@@ -211,7 +218,7 @@ const Suppliers: React.FC<SuppliersProps> = ({
           </div>
           <input 
             type="text" 
-            placeholder="Buscar proveedor por Nombre, RNC, contacto o teléfono..."
+            placeholder="Buscar por nombre, RNC, contacto o teléfono..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             style={{ 
@@ -224,8 +231,8 @@ const Suppliers: React.FC<SuppliersProps> = ({
               boxShadow: searchTerm ? '0 0 0 2px var(--accent-primary)' : '0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06)',
               transition: 'all 0.2s ease'
             }}
-            onFocus={(e) => e.target.style.boxShadow = '0 0 0 2px var(--accent-primary), 0 0 20px rgba(79, 70, 229, 0.15)'}
-            onBlur={(e) => e.target.style.boxShadow = searchTerm ? '0 0 0 2px var(--accent-primary)' : '0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06)'}
+            onFocus={(e) => e.target.style.boxShadow = '0 0 0 2px var(--accent-primary)'}
+            onBlur={(e) => e.target.style.boxShadow = searchTerm ? '0 0 0 2px var(--accent-primary)' : 'var(--shadow-sm)'}
           />
           {searchTerm && (
             <button
@@ -310,8 +317,8 @@ const Suppliers: React.FC<SuppliersProps> = ({
                 onChange={(e) => setSortBy(e.target.value as any)}
                 style={{ background: 'transparent', border: 'none', color: 'var(--text-primary)', fontSize: '0.84rem', fontWeight: 600, outline: 'none' }}
               >
-                <option value="name-asc">Orden: Nombre (A → Z)</option>
-                <option value="name-desc">Orden: Nombre (Z → A)</option>
+                <option value="name-asc">Nombre (A-Z)</option>
+                <option value="name-desc">Nombre (Z-A)</option>
                 <option value="low-desc">Más productos en stock bajo</option>
                 <option value="debt-desc">Mayor deuda pendiente</option>
               </select>
@@ -335,29 +342,51 @@ const Suppliers: React.FC<SuppliersProps> = ({
       )}
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))', gap: '20px' }}>
-        {filteredSuppliers.length === 0 && (
-          <div style={{ gridColumn: '1 / -1', padding: '40px', textAlign: 'center', color: 'var(--text-muted)' }}>
-            {searchTerm || activeFiltersCount > 0 ? 'No se encontraron proveedores con esos filtros.' : 'Aún no hay proveedores registrados.'}
-          </div>
-        )}
+        {filteredSuppliers.length === 0 && (() => {
+          const unassignedCount = inventory.filter((p) => !String(p?.supplier || '').trim()).length;
+          return (
+            <div style={{ gridColumn: '1 / -1', padding: '40px 24px', textAlign: 'center', color: 'var(--text-secondary)', border: '1px solid var(--border-light)', borderRadius: '12px', background: 'var(--bg-card)' }}>
+              <p style={{ margin: '0 0 8px 0', fontWeight: 700, color: 'var(--text-primary)' }}>
+                {searchTerm || activeFiltersCount > 0 ? 'No se encontraron proveedores con esos filtros.' : 'Aún no hay proveedores registrados.'}
+              </p>
+              {!searchTerm && activeFiltersCount === 0 && unassignedCount > 0 && (
+                <p style={{ margin: '0 0 16px 0', fontSize: '0.88rem', color: 'var(--text-secondary)' }}>
+                  Tienes {unassignedCount} {unassignedCount === 1 ? 'producto' : 'productos'} en inventario sin proveedor asignado. Crea tus proveedores aquí o asígnalos al editar cada artículo.
+                </p>
+              )}
+              {!searchTerm && activeFiltersCount === 0 && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    setEditingSupplier(null);
+                    setIsModalOpen(true);
+                  }}
+                >
+                  <Plus size={16} /> Registrar primer proveedor
+                </button>
+              )}
+            </div>
+          );
+        })()}
         {filteredSuppliers.map(supplier => {
           const st = stockStatsBySupplier.get(normalizeString(String(supplier.name || ''))) || { total: 0, low: 0, out: 0 };
           const pendingBal = Number(supplier.pendingBalance) || 0;
           return (
-          <div key={supplier.id} className="card animate-item" style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          <div key={supplier.id} className="card" style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
             <div className="flex-between" style={{ alignItems: 'flex-start' }}>
               <div style={{ display: 'flex', gap: '12px' }}>
-                <div style={{ width: '48px', height: '48px', borderRadius: '12px', background: 'var(--bg-app)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
-                  <Building2 size={24} color="var(--accent-primary)" />
+                <div style={{ width: '44px', height: '44px', borderRadius: '10px', background: 'var(--bg-app)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                  <Building2 size={22} color="var(--accent-primary)" />
                 </div>
                 <div>
-                  <h3 style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--text-primary)' }}>{supplier.name}</h3>
+                  <h3 style={{ fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)' }}>{supplier.name}</h3>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '4px', flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: '0.75rem', fontWeight: 600, color: supplier.status === 'Activo' ? 'var(--accent-success)' : 'var(--text-muted)', background: 'var(--bg-app)', padding: '2px 8px', borderRadius: '12px', display: 'inline-block' }}>
-                      {supplier.status || 'Activo'}
+                    <span style={{ fontSize: '0.74rem', fontWeight: 600, color: supplier.isFromInventory ? 'var(--accent-warning)' : supplier.status === 'Activo' ? 'var(--accent-success)' : 'var(--text-muted)', background: 'var(--bg-app)', padding: '2px 8px', borderRadius: '6px', display: 'inline-block' }}>
+                      {supplier.isFromInventory ? 'Detectado en inventario' : (supplier.status || 'Activo')}
                     </span>
                     {supplier.rnc && (
-                      <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)', background: 'var(--bg-app)', padding: '2px 8px', borderRadius: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      <span style={{ fontSize: '0.74rem', fontWeight: 600, color: 'var(--text-secondary)', background: 'var(--bg-app)', padding: '2px 8px', borderRadius: '6px', display: 'flex', alignItems: 'center', gap: '4px' }}>
                         <FileText size={10} /> RNC: {supplier.rnc}
                       </span>
                     )}
@@ -370,16 +399,18 @@ const Suppliers: React.FC<SuppliersProps> = ({
                     setEditingSupplier(supplier);
                     setIsModalOpen(true);
                   }}
-                  style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}
+                  title={supplier.isFromInventory ? 'Completar ficha del proveedor' : 'Editar proveedor'}
+                  style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: supplier.isFromInventory ? 'var(--accent-primary)' : 'var(--text-muted)' }}
                 >
-                  <Edit size={20} />
+                  <Edit size={18} />
                 </button>
-                {userData?.role === 'admin' && (
+                {userData?.role === 'admin' && !supplier.isFromInventory && (
                   <button 
                     onClick={() => handleDelete(supplier.id)}
+                    title="Eliminar proveedor"
                     style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--accent-danger)' }}
                   >
-                    <Trash2 size={20} />
+                    <Trash2 size={18} />
                   </button>
                 )}
               </div>

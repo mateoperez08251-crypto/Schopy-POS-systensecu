@@ -9,7 +9,7 @@ interface POSProps {
 
 const POS: React.FC<POSProps> = ({ salesHistory, setSalesHistory, inventory }) => {
   return (
-    <div style={{ height: '100%', position: 'relative' }}>
+    <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', position: 'relative' }}>
       <POSInterface 
         salesHistory={salesHistory} 
         setSalesHistory={setSalesHistory} 

@@ -10,7 +10,7 @@ import { saveExportedFileToDisk } from '../services/diskStorage';
 // - Guardado físico directo en Documentos\SchopyPOS\Reportes_Excel\
 // ============================================================================
 
-export type ExcelStyleMode = 'ejecutivo' | 'completo';
+export type ExcelStyleMode = 'simple' | 'ejecutivo' | 'completo';
 export type ExcelDeliveryMode = 'combined' | 'separate';
 
 export type InventoryReportId = 'inv_resumen' | 'inv_detalle' | 'inv_alertas' | 'inv_compras';
@@ -250,6 +250,100 @@ function addReportSheet(
       oddFooter: `&L&"Calibri,Regular"&8Generado: ${escHF(ctx.nowStr)}&C&"Calibri,Regular"&8Página &P de &N&R&"Calibri,Regular"&8Schopy POS`,
     },
   });
+}
+
+/**
+ * Hoja 100% plana sin colores, sin banners, sin cuadros ni gráficos:
+ * Fila 1 = encabezados en texto negro negrita; Fila 2 en adelante = todos los datos completos.
+ */
+function addPlainSheet(wb: ExcelJS.Workbook, name: string): ExcelJS.Worksheet {
+  return wb.addWorksheet(name.slice(0, 31), {
+    views: [{ state: 'frozen', ySplit: 1, showGridLines: true } as Partial<ExcelJS.WorksheetView>],
+    pageSetup: {
+      orientation: 'landscape',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0,
+      margins: { left: 0.35, right: 0.35, top: 0.45, bottom: 0.45, header: 0.2, footer: 0.2 },
+    },
+  });
+}
+
+function writePlainTable<T>(
+  ws: ExcelJS.Worksheet,
+  ctx: ReportCtx,
+  cols: TableCol[],
+  items: T[],
+  build: (item: T, r: number, idx: number) => ExcelJS.CellValue[],
+  opts: {
+    totals?: (first: number, last: number) => ExcelJS.CellValue[];
+    extraTotalRows?: Array<(first: number, last: number) => ExcelJS.CellValue[]>;
+    maxColWidth?: number;
+  } = {}
+) {
+  const BLACK = 'FF000000';
+  const hdr = ws.getRow(1);
+  hdr.height = 22;
+  cols.forEach((c, i) => {
+    const cell = hdr.getCell(i + 1);
+    cell.value = c.header;
+    cell.font = { name: FONT, size: 10.5, bold: true, color: { argb: BLACK } };
+    cell.alignment = { vertical: 'middle', horizontal: 'left' };
+    cell.border = { bottom: { style: 'thin', color: { argb: BLACK } } };
+  });
+
+  const firstRow = 2;
+  items.forEach((item, idx) => {
+    const r = firstRow + idx;
+    const row = ws.getRow(r);
+    row.height = 19;
+    const vals = build(item, r, idx);
+    vals.forEach((v, i) => {
+      const cell = row.getCell(i + 1);
+      cell.value = v;
+      cell.font = { name: FONT, size: 10, color: { argb: BLACK } };
+      applyFmt(cell, cols[i]?.fmt, ctx);
+    });
+  });
+
+  const lastRow = firstRow + items.length - 1;
+  if (items.length > 0) {
+    ws.autoFilter = {
+      from: { row: 1, column: 1 },
+      to: { row: lastRow, column: cols.length },
+    };
+  }
+
+  let nextRow = items.length > 0 ? lastRow + 1 : 2;
+  if (items.length > 0 && opts.totals) {
+    const tr = ws.getRow(nextRow);
+    tr.height = 21;
+    opts.totals(firstRow, lastRow).forEach((v, i) => {
+      const cell = tr.getCell(i + 1);
+      cell.value = v;
+      cell.font = { name: FONT, size: 10, bold: true, color: { argb: BLACK } };
+      applyFmt(cell, cols[i]?.fmt, ctx);
+      cell.border = { top: { style: 'thin', color: { argb: BLACK } } };
+    });
+    nextRow += 1;
+  }
+
+  if (items.length > 0 && opts.extraTotalRows) {
+    for (const rowFn of opts.extraTotalRows) {
+      const er = ws.getRow(nextRow);
+      er.height = 20;
+      rowFn(firstRow, lastRow).forEach((v, i) => {
+        const cell = er.getCell(i + 1);
+        cell.value = v;
+        cell.font = { name: FONT, size: 10, bold: true, color: { argb: BLACK } };
+        applyFmt(cell, cols[i]?.fmt, ctx);
+      });
+      nextRow += 1;
+    }
+  }
+
+  ws.pageSetup.printTitlesRow = '1:1';
+  autoFitColumns(ws, { min: 10, max: opts.maxColWidth || 44 });
 }
 
 function writeBanner(ws: ExcelJS.Worksheet, ctx: ReportCtx, lastCol: number, title: string, subtitle: string) {
@@ -765,7 +859,11 @@ function prepareInventoryModel(inventory: any[]) {
   const rows: InvRow[] = list
     .map((p) => {
       const stock = Math.max(0, Number(p?.stock) || 0);
-      const minStock = Number(p?.minStock) || 5;
+      const rawMin = p?.minStock;
+      const minStock =
+        rawMin === '' || rawMin === null || rawMin === undefined
+          ? 1
+          : Math.max(0, Number(rawMin) || 0);
       const cost = Math.max(0, Number(p?.costPrice) || 0);
       const price = Math.max(0, Number(p?.price) || 0);
       const costVal = round2(stock * cost);
@@ -776,7 +874,17 @@ function prepareInventoryModel(inventory: any[]) {
       const expRaw = p?.expirationDate ? new Date(p.expirationDate) : null;
       const exp = expRaw && !isNaN(expRaw.getTime()) ? expRaw : null;
       const daysToExp = exp ? Math.ceil((exp.getTime() - now.getTime()) / DAY) : null;
-      const status: StockStatus = stock <= 0 ? 'AGOTADO' : stock <= minStock ? 'STOCK BAJO' : 'ÓPTIMO';
+      // Solo es STOCK BAJO si está estrictamente por debajo de su mínimo configurado
+      const status: StockStatus =
+        stock <= 0 ? 'AGOTADO' : minStock > 0 && stock < minStock ? 'STOCK BAJO' : 'ÓPTIMO';
+
+      // Cantidad exacta a reponer para recuperar el stock mínimo (sin multiplicar x2 ni forzar mínimos artificiales de 5/10)
+      const suggested =
+        status === 'AGOTADO'
+          ? Math.max(minStock, 1)
+          : status === 'STOCK BAJO'
+          ? Math.max(1, round2(minStock - stock))
+          : 0;
 
       return {
         code: String(p?.code ?? ''),
@@ -800,12 +908,7 @@ function prepareInventoryModel(inventory: any[]) {
         expired: daysToExp !== null && daysToExp <= 0,
         expiring: daysToExp !== null && daysToExp > 0 && daysToExp <= 30,
         daysToExp,
-        suggested:
-          status === 'AGOTADO'
-            ? Math.max(minStock * 2, 10)
-            : status === 'STOCK BAJO'
-            ? Math.max(minStock * 2 - stock, 5)
-            : 0,
+        suggested,
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base', numeric: true }));
@@ -821,7 +924,9 @@ function prepareInventoryModel(inventory: any[]) {
   const lowRows = rows.filter((r) => r.status === 'STOCK BAJO');
   const expRows = rows.filter((r) => r.expired || r.expiring).sort((a, b) => (a.daysToExp ?? 0) - (b.daysToExp ?? 0));
   const alertRows = [...outRows, ...lowRows.sort((a, b) => a.stock - b.stock)];
-  const purchaseUnits = alertRows.reduce((a, r) => a + r.suggested, 0);
+  const outPurchaseUnits = round2(outRows.reduce((a, r) => a + r.suggested, 0));
+  const outPurchaseCost = round2(outRows.reduce((a, r) => a + r.suggested * r.cost, 0));
+  const purchaseUnits = round2(alertRows.reduce((a, r) => a + r.suggested, 0));
   const purchaseCost = round2(alertRows.reduce((a, r) => a + r.suggested * r.cost, 0));
 
   const categoryMap = new Map<string, { products: number; units: number; costVal: number; saleVal: number }>();
@@ -863,6 +968,8 @@ function prepareInventoryModel(inventory: any[]) {
     lowRows,
     expRows,
     alertRows,
+    outPurchaseUnits,
+    outPurchaseCost,
     purchaseUnits,
     purchaseCost,
     catEntries,
@@ -879,6 +986,233 @@ function appendInventorySheet(
   includeBarChart: boolean
 ) {
   const { currency, curFmt } = ctx;
+
+  // MODO SIMPLE (SOLO TEXTO, SIN COLORES, FILA 1 DE TÍTULOS + TODAS LAS FILAS COMPLETAS)
+  if (style === 'simple') {
+    if (reportId === 'inv_detalle') {
+      const ws = addPlainSheet(wb, 'Inventario');
+      writePlainTable(
+        ws,
+        ctx,
+        [
+          { header: 'Código' },
+          { header: 'Referencia' },
+          { header: 'Nombre' },
+          { header: 'Categoría' },
+          { header: 'Suplidor' },
+          { header: 'Ubicación' },
+          { header: 'Stock', fmt: 'int' },
+          { header: 'Stock Mínimo', fmt: 'int' },
+          { header: 'Estado' },
+          { header: 'Costo Unitario', fmt: 'money' },
+          { header: 'Precio Venta', fmt: 'money' },
+          { header: 'Precio Frecuente', fmt: 'money' },
+          { header: 'Precio Mayorista', fmt: 'money' },
+          { header: 'Valor Costo', fmt: 'money' },
+          { header: 'Valor Venta', fmt: 'money' },
+          { header: 'Ganancia Estimada', fmt: 'money' },
+          { header: 'Margen %', fmt: 'pct' },
+          { header: 'Vencimiento', fmt: 'date' },
+        ],
+        model.rows,
+        (p, r) => [
+          p.code,
+          p.ref,
+          p.name,
+          p.category,
+          p.supplier,
+          p.location,
+          p.stock,
+          p.minStock,
+          p.status,
+          p.cost,
+          p.price,
+          p.priceFrequent,
+          p.priceWholesale,
+          fx(`G${r}*J${r}`, p.costVal),
+          fx(`G${r}*K${r}`, p.saleVal),
+          fx(`O${r}-N${r}`, p.profitVal),
+          fx(`IF(O${r}>0,P${r}/O${r},0)`, p.marginPct),
+          p.exp,
+        ],
+        {
+          totals: (f, l) => [
+            'TOTAL',
+            '',
+            `${model.rows.length} productos`,
+            '',
+            '',
+            '',
+            fx(`SUBTOTAL(9,G${f}:G${l})`, model.totalUnits),
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            fx(`SUBTOTAL(9,N${f}:N${l})`, model.totalCostVal),
+            fx(`SUBTOTAL(9,O${f}:O${l})`, model.totalSaleVal),
+            fx(`SUBTOTAL(9,P${f}:P${l})`, model.potentialProfit),
+            fx(`IF(O${l + 1}>0,P${l + 1}/O${l + 1},0)`, model.avgMargin),
+            '',
+          ],
+        }
+      );
+      return;
+    }
+
+    if (reportId === 'inv_resumen') {
+      const ws = addPlainSheet(wb, 'Resumen Categorias');
+      const totalRow = 2 + model.catEntries.length;
+      writePlainTable(
+        ws,
+        ctx,
+        [
+          { header: 'Categoría' },
+          { header: 'Productos', fmt: 'int' },
+          { header: 'Unidades', fmt: 'int' },
+          { header: 'Costo Total', fmt: 'money' },
+          { header: 'Valor Venta', fmt: 'money' },
+          { header: 'Ganancia Estimada', fmt: 'money' },
+          { header: 'Margen %', fmt: 'pct' },
+          { header: '% del Total', fmt: 'pct' },
+        ],
+        model.catEntries,
+        ([name, info], r) => {
+          const prof = round2(info.saleVal - info.costVal);
+          const marg = info.saleVal > 0 ? prof / info.saleVal : 0;
+          const share = model.totalSaleVal > 0 ? info.saleVal / model.totalSaleVal : 0;
+          return [
+            name,
+            info.products,
+            info.units,
+            info.costVal,
+            info.saleVal,
+            fx(`E${r}-D${r}`, prof),
+            fx(`IF(E${r}>0,F${r}/E${r},0)`, marg),
+            fx(`IF($E$${totalRow}>0,E${r}/$E$${totalRow},0)`, share),
+          ];
+        },
+        {
+          totals: (f, l) => [
+            'TOTAL',
+            fx(`SUM(B${f}:B${l})`, model.rows.length),
+            fx(`SUM(C${f}:C${l})`, model.totalUnits),
+            fx(`SUM(D${f}:D${l})`, model.totalCostVal),
+            fx(`SUM(E${f}:E${l})`, model.totalSaleVal),
+            fx(`SUM(F${f}:F${l})`, model.potentialProfit),
+            fx(`IF(E${l + 1}>0,F${l + 1}/E${l + 1},0)`, model.avgMargin),
+            fx(`IF(E${l + 1}>0,1,0)`, model.totalSaleVal > 0 ? 1 : 0),
+          ],
+        }
+      );
+      return;
+    }
+
+    if (reportId === 'inv_alertas') {
+      const ws = addPlainSheet(wb, 'Alertas Stock');
+      const totalMissing = model.alertRows.reduce((s, p) => s + Math.max(0, p.minStock - p.stock), 0);
+      writePlainTable(
+        ws,
+        ctx,
+        [
+          { header: 'Estado' },
+          { header: 'Código' },
+          { header: 'Nombre' },
+          { header: 'Categoría' },
+          { header: 'Suplidor' },
+          { header: 'Stock', fmt: 'int' },
+          { header: 'Stock Mínimo', fmt: 'int' },
+          { header: 'Faltante', fmt: 'int' },
+          { header: 'Pedido Sugerido', fmt: 'int' },
+          { header: 'Costo Unitario', fmt: 'money' },
+          { header: 'Inversión Estimada', fmt: 'money' },
+          { header: 'Vencimiento', fmt: 'date' },
+        ],
+        model.alertRows,
+        (p, r) => [
+          p.status,
+          p.code,
+          p.name,
+          p.category,
+          p.supplier,
+          p.stock,
+          p.minStock,
+          fx(`MAX(0,G${r}-F${r})`, Math.max(0, p.minStock - p.stock)),
+          p.suggested,
+          p.cost,
+          fx(`I${r}*J${r}`, round2(p.suggested * p.cost)),
+          p.exp,
+        ],
+        {
+          totals: (f, l) => [
+            'TOTAL',
+            '',
+            `${model.alertRows.length} artículos`,
+            '',
+            '',
+            '',
+            '',
+            fx(`SUM(H${f}:H${l})`, totalMissing),
+            fx(`SUM(I${f}:I${l})`, model.purchaseUnits),
+            '',
+            fx(`SUM(K${f}:K${l})`, model.purchaseCost),
+            '',
+          ],
+        }
+      );
+      return;
+    }
+
+    if (reportId === 'inv_compras') {
+      const ws = addPlainSheet(wb, 'Compras Suplidor');
+      const flatItems = model.supplierEntries.flatMap((s) =>
+        s.items.map((item) => ({ supplierName: s.name, ...item }))
+      );
+      writePlainTable(
+        ws,
+        ctx,
+        [
+          { header: 'Suplidor' },
+          { header: 'Código' },
+          { header: 'Nombre' },
+          { header: 'Estado' },
+          { header: 'Stock Actual', fmt: 'int' },
+          { header: 'Stock Mínimo', fmt: 'int' },
+          { header: 'Pedido Sugerido', fmt: 'int' },
+          { header: 'Costo Unitario', fmt: 'money' },
+          { header: 'Subtotal Estimado', fmt: 'money' },
+        ],
+        flatItems,
+        (p, r) => [
+          p.supplierName,
+          p.code,
+          p.name,
+          p.status,
+          p.stock,
+          p.minStock,
+          p.suggested,
+          p.cost,
+          fx(`G${r}*H${r}`, round2(p.suggested * p.cost)),
+        ],
+        {
+          totals: (f, l) => [
+            'TOTAL',
+            '',
+            `${flatItems.length} artículos`,
+            '',
+            '',
+            '',
+            fx(`SUM(G${f}:G${l})`, model.purchaseUnits),
+            '',
+            fx(`SUM(I${f}:I${l})`, model.purchaseCost),
+          ],
+        }
+      );
+      return;
+    }
+    return;
+  }
 
   if (reportId === 'inv_resumen') {
     const ws = addReportSheet(wb, ctx, 'Resumen Inventario');
@@ -898,9 +1232,18 @@ function appendInventorySheet(
     writeKpiCard(ws, 7, 8, 5, 'Valor en venta', model.totalSaleVal, curFmt, `Margen ${pctText(model.avgMargin)}`);
 
     writeKpiCard(ws, 1, 2, 9, 'Ganancia potencial', model.potentialProfit, curFmt, 'Venta menos costo');
-    writeKpiCard(ws, 3, 4, 9, 'Agotados', model.outRows.length, '#,##0', 'Stock en 0');
+    writeKpiCard(ws, 3, 4, 9, 'Agotados', model.outRows.length, '#,##0', `${intText(model.outPurchaseUnits)} uds · ${formatMoneyText(model.outPurchaseCost, currency)}`);
     writeKpiCard(ws, 5, 6, 9, 'Stock bajo', model.lowRows.length, '#,##0', `${model.expRows.length} vencimiento(s)`);
-    writeKpiCard(ws, 7, 8, 9, 'Compra sugerida', model.purchaseCost, curFmt, `${intText(model.purchaseUnits)} unidades`);
+    writeKpiCard(
+      ws,
+      7,
+      8,
+      9,
+      'Reposición al mínimo',
+      model.purchaseCost,
+      curFmt,
+      `${intText(model.purchaseUnits)} uds (${model.outRows.length} agot., ${model.lowRows.length} bajos)`
+    );
 
     let nextRow = 13;
     if (includeBarChart && model.catEntries.length > 0) {
@@ -975,7 +1318,7 @@ function appendInventorySheet(
     const isExec = style === 'ejecutivo';
     const ws = addReportSheet(wb, ctx, 'Detalle Inventario', { freezeRow: 5, freezeCol: isExec ? 2 : 3 });
     if (isExec) {
-      writeBanner(ws, ctx, 9, 'CATÁLOGO EJECUTIVO DE INVENTARIO (A-Z)', `Generado: ${ctx.nowStr} · ${model.rows.length} productos`);
+      writeBanner(ws, ctx, 9, 'CATÁLOGO DE INVENTARIO', `Generado: ${ctx.nowStr} · ${model.rows.length} productos`);
       writeTable(
         ws,
         ctx,
@@ -1019,7 +1362,7 @@ function appendInventorySheet(
         }
       );
     } else {
-      writeBanner(ws, ctx, 17, 'DETALLE COMPLETO DE INVENTARIO (A-Z)', `Catálogo valorizado completo · ${ctx.nowStr}`);
+      writeBanner(ws, ctx, 17, 'DETALLE DE INVENTARIO', `Catálogo valorizado · ${ctx.nowStr}`);
       writeTable(
         ws,
         ctx,
@@ -1287,13 +1630,22 @@ export async function exportInventoryExcelPro(
   const reports: InventoryReportId[] =
     options.reports && options.reports.length > 0
       ? options.reports
+      : style === 'simple'
+      ? ['inv_detalle']
       : style === 'ejecutivo'
       ? ['inv_resumen', 'inv_detalle']
       : ['inv_resumen', 'inv_detalle', 'inv_alertas', 'inv_compras'];
 
   const model = prepareInventoryModel(inventory);
-  const ctx = makeCtx(meta, style === 'ejecutivo' ? 'Reporte Ejecutivo de Inventario' : 'Reporte Completo de Inventario');
-  const styleTag = style === 'ejecutivo' ? 'Ejecutivo' : 'Completo';
+  const ctx = makeCtx(
+    meta,
+    style === 'simple'
+      ? 'Inventario Simple'
+      : style === 'ejecutivo'
+      ? 'Reporte Ejecutivo de Inventario'
+      : 'Reporte Completo de Inventario'
+  );
+  const styleTag = style === 'simple' ? 'Simple' : style === 'ejecutivo' ? 'Ejecutivo' : 'Completo';
   const files: ExcelExportFileResult[] = [];
 
   if (delivery === 'separate') {
@@ -1410,6 +1762,130 @@ function appendDashboardSheet(
 ) {
   const { currency, curFmt } = ctx;
   const period = String(periodLabel || 'Período actual');
+
+  // MODO SIMPLE (SOLO TEXTO, SIN COLORES NI GRÁFICOS)
+  if (style === 'simple') {
+    if (reportId === 'dash_resumen') {
+      const ws = addPlainSheet(wb, 'Resumen');
+      const rows: Array<{ label: string; value: ExcelJS.CellValue; fmt?: ColFmt; note: string }> = [
+        { label: 'Período', value: period, note: ctx.nowStr },
+        { label: 'Facturas Emitidas', value: model.invoices, fmt: 'int', note: 'Ventas completadas' },
+        { label: 'Ingresos Facturados', value: model.totalRev, fmt: 'money', note: 'Total con ITBIS' },
+        { label: 'Subtotal Neto (sin ITBIS)', value: model.subtotalNet, fmt: 'money', note: 'Base real de venta' },
+        { label: 'ITBIS / Impuesto', value: model.totalTax, fmt: 'money', note: 'Separado de la ganancia' },
+        { label: 'Costo de Mercancía', value: model.totalCosts, fmt: 'money', note: 'Costo directo vendido' },
+        { label: 'Ganancia Neta Real', value: model.netProfit, fmt: 'money', note: 'Subtotal neto menos costo' },
+        { label: 'Margen Neto %', value: model.globalMargin, fmt: 'pct', note: 'Ganancia / Subtotal neto' },
+        { label: 'Ticket Promedio', value: model.avgTicket, fmt: 'money', note: 'Por factura' },
+        { label: 'Crédito por Cobrar', value: model.creditPending, fmt: 'money', note: 'Saldo pendiente' },
+        ...model.payments.map((p) => ({
+          label: `Método de Pago: ${p.label}`,
+          value: p.value,
+          fmt: 'money' as ColFmt,
+          note: model.pmTotal > 0 ? `${pctText(p.value / model.pmTotal)} del total` : '',
+        })),
+      ];
+      writePlainTable(
+        ws,
+        ctx,
+        [
+          { header: 'Indicador' },
+          { header: 'Valor' },
+          { header: 'Detalle' },
+        ],
+        rows,
+        (r) => [r.label, r.value, r.note]
+      );
+      rows.forEach((r, idx) => {
+        if (r.fmt) applyFmt(ws.getCell(idx + 2, 2), r.fmt, ctx);
+      });
+      return;
+    }
+
+    if (reportId === 'dash_financiero') {
+      const ws = addPlainSheet(wb, 'Estado Financiero');
+      const finIng = round2(model.financials.reduce((a, f) => a + f.ingresos, 0));
+      const finSub = round2(model.financials.reduce((a, f) => a + f.subtotal, 0));
+      const finTax = round2(model.financials.reduce((a, f) => a + f.impuesto, 0));
+      const finCost = round2(model.financials.reduce((a, f) => a + f.costos, 0));
+      const finProf = round2(finSub - finCost);
+      const finMarg = finSub > 0 ? finProf / finSub : 0;
+
+      writePlainTable(
+        ws,
+        ctx,
+        [
+          { header: 'Período' },
+          { header: 'Ingresos Facturados', fmt: 'money' },
+          { header: 'Subtotal Neto', fmt: 'money' },
+          { header: 'ITBIS / Impuesto', fmt: 'money' },
+          { header: 'Costos', fmt: 'money' },
+          { header: 'Ganancia Neta', fmt: 'money' },
+          { header: 'Margen %', fmt: 'pct' },
+        ],
+        model.financials,
+        (f, r) => [
+          f.name,
+          f.ingresos,
+          f.subtotal,
+          f.impuesto,
+          f.costos,
+          fx(`C${r}-E${r}`, f.ganancia),
+          fx(`IF(C${r}>0,F${r}/C${r},0)`, f.subtotal > 0 ? f.ganancia / f.subtotal : 0),
+        ],
+        {
+          totals: (f, l) => [
+            'TOTAL',
+            fx(`SUM(B${f}:B${l})`, finIng),
+            fx(`SUM(C${f}:C${l})`, finSub),
+            fx(`SUM(D${f}:D${l})`, finTax),
+            fx(`SUM(E${f}:E${l})`, finCost),
+            fx(`SUM(F${f}:F${l})`, finProf),
+            fx(`IF(C${l + 1}>0,F${l + 1}/C${l + 1},0)`, finMarg),
+          ],
+        }
+      );
+      return;
+    }
+
+    if (reportId === 'dash_productos_pagos') {
+      const ws = addPlainSheet(wb, 'Top Productos');
+      const avgTopPrice = model.topUnitsSum > 0 ? round2(model.topRevSum / model.topUnitsSum) : 0;
+      writePlainTable(
+        ws,
+        ctx,
+        [
+          { header: 'Rank', fmt: 'int' },
+          { header: 'Producto' },
+          { header: 'Unidades', fmt: 'int' },
+          { header: 'Ingresos Netos', fmt: 'money' },
+          { header: 'Precio Promedio', fmt: 'money' },
+          { header: '% del Top', fmt: 'pct' },
+        ],
+        model.topProds,
+        (p, r, i) => [
+          i + 1,
+          p.name,
+          p.sold,
+          p.revenue,
+          fx(`IF(C${r}>0,D${r}/C${r},0)`, p.sold > 0 ? round2(p.revenue / p.sold) : 0),
+          model.topRevSum > 0 ? p.revenue / model.topRevSum : 0,
+        ],
+        {
+          totals: (f, l) => [
+            '',
+            'TOTAL',
+            fx(`SUM(C${f}:C${l})`, model.topUnitsSum),
+            fx(`SUM(D${f}:D${l})`, model.topRevSum),
+            fx(`IF(C${l + 1}>0,D${l + 1}/C${l + 1},0)`, avgTopPrice),
+            fx(`SUM(F${f}:F${l})`, model.topRevSum > 0 ? 1 : 0),
+          ],
+        }
+      );
+      return;
+    }
+    return;
+  }
 
   if (reportId === 'dash_resumen') {
     const ws = addReportSheet(wb, ctx, 'Resumen Ejecutivo');
@@ -1634,8 +2110,15 @@ export async function exportDashboardExcelPro(
       : ['dash_resumen', 'dash_financiero', 'dash_productos_pagos'];
 
   const model = prepareDashboardModel(data);
-  const ctx = makeCtx(meta, style === 'ejecutivo' ? 'Reporte Ejecutivo Financiero' : 'Reporte Completo Financiero');
-  const styleTag = style === 'ejecutivo' ? 'Ejecutivo' : 'Completo';
+  const ctx = makeCtx(
+    meta,
+    style === 'simple'
+      ? 'Reporte Simple Financiero'
+      : style === 'ejecutivo'
+      ? 'Reporte Ejecutivo Financiero'
+      : 'Reporte Completo Financiero'
+  );
+  const styleTag = style === 'simple' ? 'Simple' : style === 'ejecutivo' ? 'Ejecutivo' : 'Completo';
   const files: ExcelExportFileResult[] = [];
 
   if (delivery === 'separate') {
@@ -1726,6 +2209,136 @@ function appendSalesSheet(
   includeBarChart: boolean
 ) {
   const { currency, curFmt } = ctx;
+
+  // MODO SIMPLE (SOLO TEXTO, SIN COLORES NI GRÁFICOS, TODAS LAS COLUMNAS COMPLETAS)
+  if (style === 'simple') {
+    if (reportId === 'sales_detalle') {
+      const ws = addPlainSheet(wb, 'Ventas');
+      writePlainTable(
+        ws,
+        ctx,
+        [
+          { header: 'ID Ticket' },
+          { header: 'Fecha' },
+          { header: 'Hora' },
+          { header: 'Cliente' },
+          { header: 'RNC / Cédula' },
+          { header: 'NCF' },
+          { header: 'Tipo Factura' },
+          { header: 'Método Pago' },
+          { header: 'Total', fmt: 'money' },
+          { header: 'Abonado', fmt: 'money' },
+          { header: 'Saldo Pendiente', fmt: 'money' },
+          { header: 'Estado' },
+          { header: 'Productos' },
+        ],
+        model.list,
+        (sale) => {
+          const t = round2(Number(sale.total) || 0);
+          const isRet = sale.status === 'returned';
+          const isCred = Boolean(
+            sale.isCredit ||
+              String(sale.paymentMethod || '').toLowerCase().includes('crédito') ||
+              String(sale.paymentMethod || '').toLowerCase().includes('credito')
+          );
+          const paid = isRet ? 0 : isCred ? round2(Number(sale.amountPaid) || 0) : t;
+          const bal = isRet ? 0 : isCred ? round2(sale.balanceDue !== undefined ? Number(sale.balanceDue) : Math.max(0, t - paid)) : 0;
+          return [
+            String(sale.id ?? ''),
+            sale.date || (typeof sale.createdAt === 'string' ? sale.createdAt.split('T')[0] : ''),
+            sale.time || '',
+            sale.client || 'Público en General',
+            sale.clientRnc || '',
+            sale.ncf || '',
+            sale.invoiceType === 'credito' ? 'Crédito Fiscal' : sale.invoiceType === 'consumo' ? 'Consumo' : 'Ticket',
+            sale.paymentMethod || 'Efectivo',
+            t,
+            paid,
+            bal,
+            isRet ? 'DEVUELTA' : 'COMPLETADA',
+            truncate((Array.isArray(sale.items) ? sale.items : []).map((i: any) => `${i?.name ?? ''} x${i?.quantity ?? 0}`).join(', '), 250),
+          ];
+        },
+        {
+          maxColWidth: 50,
+          totals: (f, l) => [
+            'TOTAL NETO',
+            '',
+            '',
+            `${model.completed.length} completadas`,
+            '',
+            '',
+            '',
+            '',
+            fx(`SUMIF(L${f}:L${l},"COMPLETADA",I${f}:I${l})`, model.totalAmount),
+            fx(`SUMIF(L${f}:L${l},"COMPLETADA",J${f}:J${l})`, model.totalPaidAmount),
+            fx(`SUMIF(L${f}:L${l},"COMPLETADA",K${f}:K${l})`, model.totalCreditPending),
+            'COMPLETADAS',
+            '',
+          ],
+          extraTotalRows:
+            model.returned.length > 0
+              ? [
+                  (f, l) => [
+                    'DEVOLUCIONES',
+                    '',
+                    '',
+                    `${model.returned.length} devuelta(s) (excluidas)`,
+                    '',
+                    '',
+                    '',
+                    '',
+                    fx(`SUMIF(L${f}:L${l},"DEVUELTA",I${f}:I${l})`, model.returnedAmount),
+                    0,
+                    0,
+                    'DEVUELTA',
+                    '',
+                  ],
+                ]
+              : undefined,
+        }
+      );
+      return;
+    }
+
+    if (reportId === 'sales_resumen') {
+      const ws = addPlainSheet(wb, 'Resumen Ventas');
+      const rows: Array<{ label: string; amount: ExcelJS.CellValue; fmt: ColFmt; extra: string }> = [
+        { label: 'Ventas Completadas', amount: model.completed.length, fmt: 'int', extra: model.period },
+        { label: 'Total Facturado Neto', amount: model.totalAmount, fmt: 'money', extra: 'Excluye devoluciones' },
+        { label: 'Total Cobrado / Abonado', amount: model.totalPaidAmount, fmt: 'money', extra: 'Efectivo, tarjeta, transf. y abonos' },
+        { label: 'Saldo Pendiente a Crédito', amount: model.totalCreditPending, fmt: 'money', extra: 'Por cobrar' },
+        { label: 'Ticket Promedio', amount: model.avgTicket, fmt: 'money', extra: 'Por venta completada' },
+        { label: 'Ventas Devueltas', amount: model.returned.length, fmt: 'int', extra: formatMoneyText(model.returnedAmount, currency) },
+        ...model.methodEntries.map(([m, v]) => ({
+          label: `Método: ${m}`,
+          amount: v,
+          fmt: 'money' as ColFmt,
+          extra: model.totalAmount > 0 ? pctText(v / model.totalAmount) : '0.0%',
+        })),
+        ...model.typeEntries.map(([tLabel, v]) => ({
+          label: `Comprobante: ${tLabel}`,
+          amount: v,
+          fmt: 'money' as ColFmt,
+          extra: model.totalAmount > 0 ? pctText(v / model.totalAmount) : '0.0%',
+        })),
+      ];
+      writePlainTable(
+        ws,
+        ctx,
+        [
+          { header: 'Concepto' },
+          { header: 'Monto / Cantidad' },
+          { header: 'Detalle' },
+        ],
+        rows,
+        (r) => [r.label, r.amount, r.extra]
+      );
+      rows.forEach((r, idx) => applyFmt(ws.getCell(idx + 2, 2), r.fmt, ctx));
+      return;
+    }
+    return;
+  }
 
   if (reportId === 'sales_resumen') {
     const ws = addReportSheet(wb, ctx, 'Resumen Ventas');
@@ -1976,11 +2589,22 @@ export async function exportSalesHistoryExcelPro(
   const delivery: ExcelDeliveryMode = options.delivery || 'combined';
   const includeBarChart = options.includeBarChart !== false;
   const reports: SalesReportId[] =
-    options.reports && options.reports.length > 0 ? options.reports : ['sales_resumen', 'sales_detalle'];
+    options.reports && options.reports.length > 0
+      ? options.reports
+      : style === 'simple'
+      ? ['sales_detalle']
+      : ['sales_resumen', 'sales_detalle'];
 
   const model = prepareSalesModel(sales);
-  const ctx = makeCtx(meta, style === 'ejecutivo' ? 'Historial Ejecutivo de Ventas' : 'Historial Completo de Ventas');
-  const styleTag = style === 'ejecutivo' ? 'Ejecutivo' : 'Completo';
+  const ctx = makeCtx(
+    meta,
+    style === 'simple'
+      ? 'Historial Simple de Ventas'
+      : style === 'ejecutivo'
+      ? 'Historial Ejecutivo de Ventas'
+      : 'Historial Completo de Ventas'
+  );
+  const styleTag = style === 'simple' ? 'Simple' : style === 'ejecutivo' ? 'Ejecutivo' : 'Completo';
   const files: ExcelExportFileResult[] = [];
 
   if (delivery === 'separate') {

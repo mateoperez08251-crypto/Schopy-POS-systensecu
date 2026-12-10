@@ -6,7 +6,19 @@ import { getLocalData, saveLocalData, getLocalStoreSettings } from './localDb';
 import { readCollectionFromDisk, saveExportedFileToDisk } from './diskStorage';
 import { isMasterCloudBackupNode, mirrorCollectionToDisk, notifyReloadAllCollections } from './lanSync';
 
-export const COLLECTIONS = ['inventory', 'customers', 'sales', 'mechanics', 'staff', 'suppliers', 'receivings'];
+export const COLLECTIONS = [
+  'inventory',
+  'customers',
+  'sales',
+  'mechanics',
+  'staff',
+  'suppliers',
+  'receivings',
+  'quotes',
+  'repairs',
+  'returns',
+  'cash_registers',
+];
 const DEFAULT_BACKUP_ID = 'local_store_backup';
 const STATS_META_KEY = 'schopy_auto_backup_stats_v2';
 
@@ -303,13 +315,13 @@ export const getLastBackupInfo = (): BackupStats | null => {
       formattedDate: isNaN(dateObj.getTime())
         ? 'Reciente'
         : dateObj.toLocaleString('es-DO', {
-            year: 'numeric',
-            month: 'short',
-            day: 'numeric',
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-          }),
+          year: 'numeric',
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
       inventoryCount: data.stats?.inventoryCount || data.collections?.inventory?.length || 0,
       salesCount: data.stats?.salesCount || data.collections?.sales?.length || 0,
       customersCount: data.stats?.customersCount || data.collections?.customers?.length || 0,
@@ -429,9 +441,9 @@ export const restoreSnapshotToDatabase = async (snapshot: any, companyId?: strin
             col === 'sales'
               ? rest
               : (() => {
-                  const { id: _id, ...r } = rest;
-                  return r;
-                })();
+                const { id: _id, ...r } = rest;
+                return r;
+              })();
           batch.set(doc(db, col, docId), stripUndefined({ ...data, companyId: targetCompanyId }));
           restored[col]++;
         }

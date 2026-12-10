@@ -1,6 +1,6 @@
 [package]
 name = "desktop-pos"
-version = "2.0.1"
+version = "3.0.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -25,6 +25,10 @@ serde_json = "1"
 tauri-plugin-http = "2"
 tauri-plugin-updater = "2.11.0"
 tauri-plugin-process = "2.3.1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tiny_http = "0.12"
+ureq = { version = "2", default-features = false }
+urlencoding = "2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

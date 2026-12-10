@@ -28,9 +28,10 @@ import {
 
 interface LanDataConfigCardProps {
   compact?: boolean;
+  embedded?: boolean;
 }
 
-const LanDataConfigCard: React.FC<LanDataConfigCardProps> = ({ compact = false }) => {
+const LanDataConfigCard: React.FC<LanDataConfigCardProps> = ({ compact = false, embedded = false }) => {
   const { userData, companyId } = useAuth();
   const effectiveCompanyId = userData?.companyId || companyId || 'local';
   const [paths, setPaths] = useState<DataPathsInfo | null>(null);
@@ -166,53 +167,52 @@ const LanDataConfigCard: React.FC<LanDataConfigCardProps> = ({ compact = false }
   };
 
   return (
-    <div className="card" style={{ padding: compact ? '20px' : '24px' }}>
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: '12px',
-          borderBottom: '1px solid var(--border-light)',
-          paddingBottom: '14px',
-          marginBottom: '18px',
-        }}
-      >
-        <div>
-          <h2 style={{ fontSize: '1.1rem', fontWeight: 700, margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Server size={20} color="var(--accent-primary)" /> Red LAN (PC Principal) y Carpeta de Datos Visible
-          </h2>
-          <p style={{ margin: '4px 0 0 0', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-            Los datos reales viven en esta PC / red LAN. Firebase solo recibe copias hacia la nube y nunca sobrescribe tus datos automáticamente.
-          </p>
-        </div>
-
-        <button
-          type="button"
-          className="btn btn-outline"
-          onClick={() => void openDataFolderInExplorer()}
+    <div className={embedded ? undefined : 'card'} style={{ padding: embedded ? 0 : compact ? '20px' : '24px' }}>
+      {!embedded && (
+        <div
           style={{
-            display: 'inline-flex',
+            display: 'flex',
+            justifyContent: 'space-between',
             alignItems: 'center',
-            gap: '8px',
-            borderColor: 'var(--accent-primary)',
-            color: 'var(--accent-primary)',
-            fontWeight: 700,
+            flexWrap: 'wrap',
+            gap: '12px',
+            borderBottom: '1px solid var(--border-light)',
+            paddingBottom: '14px',
+            marginBottom: '16px',
           }}
         >
-          <FolderOpen size={16} /> Abrir Carpeta en Explorador
-        </button>
-      </div>
+          <div>
+            <h2 style={{ fontSize: '1.1rem', fontWeight: 700, margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Server size={20} color="var(--accent-primary)" /> Red Local (LAN) y Datos
+            </h2>
+            <p style={{ margin: '4px 0 0 0', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+              Base de datos local SQLite WAL en disco, sincronización entre cajas por red interna LAN y respaldo unidireccional en la nube.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-outline"
+            onClick={() => void openDataFolderInExplorer()}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '8px',
+              borderColor: 'var(--accent-primary)',
+              color: 'var(--accent-primary)',
+              fontWeight: 700,
+            }}
+          >
+            <FolderOpen size={16} /> Abrir Carpeta en Explorador
+          </button>
+        </div>
+      )}
 
       {/* Ruta física visible en Windows */}
       <div
         style={{
-          padding: '12px 14px',
-          borderRadius: '10px',
-          background: 'var(--bg-app)',
-          border: '1px solid var(--border-medium)',
-          marginBottom: '18px',
+          padding: embedded ? '14px 20px' : '0 0 14px 0',
+          borderBottom: '1px solid var(--border-light)',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
@@ -222,30 +222,30 @@ const LanDataConfigCard: React.FC<LanDataConfigCardProps> = ({ compact = false }
       >
         <div style={{ minWidth: 0 }}>
           <div style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--text-secondary)', textTransform: 'uppercase' }}>
-            Ubicación real de archivos de datos en esta PC
+            Base de datos SQLite (WAL) y carpeta visible
           </div>
-          <div style={{ fontFamily: 'monospace', fontSize: '0.86rem', fontWeight: 700, color: 'var(--text-primary)', marginTop: '2px', wordBreak: 'break-all' }}>
-            {paths?.rootDir || 'Documentos\\SchopyPOS'}
-          </div>
-          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-            Subcarpetas: <b>Datos</b> (JSON atómicos) · <b>Respaldos</b> · <b>Reportes_Excel</b> · <b>Reportes_PDF</b>
+          <div style={{ fontFamily: 'monospace', fontSize: '0.85rem', fontWeight: 700, color: 'var(--text-primary)', marginTop: '2px', wordBreak: 'break-all' }}>
+            {paths?.dbFile || paths?.rootDir || 'Documentos\\SchopyPOS\\Datos\\schopy_pos.db'}
           </div>
         </div>
         <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-          <button type="button" className="btn btn-outline" style={{ padding: '6px 10px', fontSize: '0.76rem' }} onClick={() => void openDataFolderInExplorer('Datos')}>
+          <button type="button" className="btn btn-outline" style={{ padding: '5px 10px', fontSize: '0.76rem' }} onClick={() => void openDataFolderInExplorer()}>
+            <FolderOpen size={13} /> Abrir
+          </button>
+          <button type="button" className="btn btn-outline" style={{ padding: '5px 10px', fontSize: '0.76rem' }} onClick={() => void openDataFolderInExplorer('Datos')}>
             Datos
           </button>
-          <button type="button" className="btn btn-outline" style={{ padding: '6px 10px', fontSize: '0.76rem' }} onClick={() => void openDataFolderInExplorer('Reportes_Excel')}>
+          <button type="button" className="btn btn-outline" style={{ padding: '5px 10px', fontSize: '0.76rem' }} onClick={() => void openDataFolderInExplorer('Reportes_Excel')}>
             Excel
           </button>
-          <button type="button" className="btn btn-outline" style={{ padding: '6px 10px', fontSize: '0.76rem' }} onClick={() => void openDataFolderInExplorer('Respaldos')}>
+          <button type="button" className="btn btn-outline" style={{ padding: '5px 10px', fontSize: '0.76rem' }} onClick={() => void openDataFolderInExplorer('Respaldos')}>
             Respaldos
           </button>
         </div>
       </div>
 
       {/* Selector de Rol de PC en LAN */}
-      <div style={{ marginBottom: '16px' }}>
+      <div style={{ padding: embedded ? '14px 20px' : '14px 0', borderBottom: '1px solid var(--border-light)' }}>
         <label style={{ display: 'block', fontSize: '0.84rem', fontWeight: 700, color: 'var(--text-secondary)', marginBottom: '8px' }}>
           Rol de esta computadora en tu negocio
         </label>
@@ -253,20 +253,20 @@ const LanDataConfigCard: React.FC<LanDataConfigCardProps> = ({ compact = false }
           {[
             {
               id: 'principal' as PcNetworkRole,
-              title: 'PC Principal (Servidor LAN)',
-              desc: 'Dueña de los datos en disco y LAN. Envía copias solo de ida hacia Firebase (nunca se sobrescribe sola).',
+              title: 'Equipo Principal (Servidor LAN)',
+              desc: 'Almacena los datos en disco, atiende las demás cajas en red local y respalda en la nube.',
               icon: Server,
             },
             {
               id: 'secondary' as PcNetworkRole,
-              title: 'PC Caja Secundaria (LAN)',
-              desc: 'Trabaja 100% contra la PC Principal por IP/LAN (sin tocar Firebase ni depender de internet).',
+              title: 'Caja Secundaria (LAN)',
+              desc: 'Se conecta al equipo principal mediante dirección IP dentro de la red local.',
               icon: Monitor,
             },
             {
               id: 'standalone' as PcNetworkRole,
-              title: 'PC Única (Independiente)',
-              desc: 'Datos en disco visible local y respaldo unidireccional hacia Firebase (solo PC → Nube).',
+              title: 'Equipo Independiente',
+              desc: 'Almacena los datos en disco local y envía copias de respaldo a la nube.',
               icon: Laptop,
             },
           ].map((opt) => {
@@ -311,13 +311,11 @@ const LanDataConfigCard: React.FC<LanDataConfigCardProps> = ({ compact = false }
       {role === 'principal' && (
         <div
           style={{
-            padding: '14px 16px',
-            borderRadius: '12px',
-            background: 'rgba(16, 185, 129, 0.08)',
-            border: '1px solid rgba(16, 185, 129, 0.35)',
+            padding: embedded ? '14px 20px' : '14px 0',
+            borderBottom: '1px solid var(--border-light)',
             display: 'flex',
             flexDirection: 'column',
-            gap: '10px',
+            gap: '8px',
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
@@ -380,13 +378,11 @@ const LanDataConfigCard: React.FC<LanDataConfigCardProps> = ({ compact = false }
       {role === 'secondary' && (
         <div
           style={{
-            padding: '14px 16px',
-            borderRadius: '12px',
-            background: 'var(--bg-app)',
-            border: '1px solid var(--border-medium)',
+            padding: embedded ? '14px 20px' : '14px 0',
+            borderBottom: '1px solid var(--border-light)',
             display: 'flex',
             flexDirection: 'column',
-            gap: '12px',
+            gap: '10px',
           }}
         >
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 110px', gap: '10px' }}>
@@ -460,11 +456,7 @@ const LanDataConfigCard: React.FC<LanDataConfigCardProps> = ({ compact = false }
       {role !== 'secondary' && (
         <div
           style={{
-            marginTop: '14px',
-            padding: '14px 16px',
-            borderRadius: '12px',
-            background: 'var(--bg-app)',
-            border: '1px solid var(--border-medium)',
+            padding: embedded ? '14px 20px' : '14px 0 0 0',
             display: 'flex',
             flexDirection: 'column',
             gap: '10px',
@@ -472,11 +464,10 @@ const LanDataConfigCard: React.FC<LanDataConfigCardProps> = ({ compact = false }
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.84rem', fontWeight: 700, color: 'var(--text-primary)' }}>
             <ShieldCheck size={17} color="var(--accent-success)" />
-            Firebase en modo Solo Respaldo (PC → Nube)
+            Respaldo en la Nube (Firebase)
           </div>
           <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-            Firebase <strong>nunca sobrescribe ni borra</strong> tus productos, ventas, clientes o proveedores automáticamente.
-            Solo envía copias hacia la nube. Si alguna vez cambias de PC o deseas recuperar datos de la nube, usa el botón manual de abajo.
+            Los registros locales se envían como copia de respaldo hacia la nube sin sobrescribir este equipo. Si necesitas recuperar información desde la nube, utiliza la restauración manual.
           </p>
           <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
             <button
@@ -486,7 +477,7 @@ const LanDataConfigCard: React.FC<LanDataConfigCardProps> = ({ compact = false }
               onClick={() => void handleManualCloudUpload()}
               style={{ fontWeight: 700, fontSize: '0.8rem', borderColor: 'var(--accent-success)', color: 'var(--accent-success)' }}
             >
-              <CloudUpload size={15} /> {cloudAction === 'pushing' ? 'Subiendo a Firebase...' : 'Subir Respaldo a Firebase (PC → Nube)'}
+              <CloudUpload size={15} /> {cloudAction === 'pushing' ? 'Enviando respaldo...' : 'Enviar respaldo a la nube'}
             </button>
             <button
               type="button"
@@ -495,7 +486,7 @@ const LanDataConfigCard: React.FC<LanDataConfigCardProps> = ({ compact = false }
               onClick={() => void handleManualCloudPull()}
               style={{ fontWeight: 700, fontSize: '0.8rem', borderColor: '#D97706', color: '#B45309' }}
             >
-              <CloudDownload size={15} /> {cloudAction === 'pulling' ? 'Trayendo desde Firebase...' : 'Traer Datos desde Firebase (Nube → PC)'}
+              <CloudDownload size={15} /> {cloudAction === 'pulling' ? 'Restaurando...' : 'Restaurar desde la nube'}
             </button>
           </div>
         </div>

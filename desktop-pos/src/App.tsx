@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route } from 'react-router-dom';
 import './index.css';
-import { INITIAL_SUPPLIERS } from './mockData';
 
 // Componentes
 import Sidebar from './components/Sidebar';
@@ -29,6 +28,8 @@ import Settings from './pages/Settings';
 import MechanicDashboard from './pages/MechanicDashboard';
 import Help from './pages/Help';
 import CashRegister from './pages/CashRegister';
+import CreditAccounts from './pages/CreditAccounts';
+import Quotes from './pages/Quotes';
 import RestockModal from './components/inventory/RestockModal';
 import UpdateModal from './components/UpdateModal';
 import InteractiveGuideOverlay from './components/guide/InteractiveGuideOverlay';
@@ -45,7 +46,8 @@ import { subscribeToSuppliers } from './firebase/suppliersService';
 import { startAutoBackupSchedule, triggerAutoBackup } from './services/autoBackup';
 import { initDataSyncSubsystem } from './services/lanSync';
 import { installGlobalErrorHandlers } from './services/errorReporter';
-import { sortSuppliers } from './utils/suppliers';
+import { mergeSuppliersWithInventory } from './utils/suppliers';
+import { getSaleBalanceDue, isCreditSale } from './utils/creditHelpers';
 
 const BarcodeGenerator = React.lazy(() => import('./pages/BarcodeGenerator'));
 const InventoryLookup = React.lazy(() => import('./pages/InventoryLookup'));
@@ -55,11 +57,22 @@ const SeasonalLayer = React.lazy(() => import('./theme/SeasonalLayer'));
 function App() {
   const [salesHistory, setSalesHistory] = useState<any[]>([]);
   const [inventory, setInventory] = useState<any[]>([]);
-  const [suppliers, setSuppliers] = useState<any[]>(INITIAL_SUPPLIERS);
+  const [suppliers, setSuppliers] = useState<any[]>([]);
   const [customers, setCustomers] = useState<any[]>([]);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
   const [isRestockModalOpen, setIsRestockModalOpen] = useState(false);
   const [restockInitialSearch, setRestockInitialSearch] = useState('');
+
+  const pendingCreditDebtorsCount = React.useMemo(() => {
+    const keys = new Set<string>();
+    salesHistory.forEach((s) => {
+      if (s?.status === 'returned' || !isCreditSale(s)) return;
+      if (getSaleBalanceDue(s) <= 0.01) return;
+      const k = String(s.creditCustomerId || s.customerId || s.clientRnc || s.client || s.id).trim().toLowerCase();
+      if (k) keys.add(k);
+    });
+    return keys.size;
+  }, [salesHistory]);
 
   const openRestockModal = (initialQuery = '') => {
     setRestockInitialSearch(initialQuery);
@@ -71,7 +84,10 @@ function App() {
   const { isChristmas, reduceMotion } = useSeasonalTheme();
 
   const effectiveCompanyId = userData?.companyId || companyId || 'local';
-  const sortedSuppliers = React.useMemo(() => sortSuppliers(suppliers), [suppliers]);
+  const sortedSuppliers = React.useMemo(
+    () => mergeSuppliersWithInventory(suppliers, inventory),
+    [suppliers, inventory]
+  );
 
   // Telemetría global de errores hacia el Monitor de Errores del Super Admin
   useEffect(() => {
@@ -104,7 +120,7 @@ function App() {
       setCustomers(items);
     });
     const unsubSuppliers = subscribeToSuppliers(effectiveCompanyId, (items) => {
-      if (items.length > 0) setSuppliers(items);
+      setSuppliers(items);
     });
     const unsubSales = subscribeToSales(effectiveCompanyId, (items) => {
       setSalesHistory(
@@ -151,7 +167,10 @@ function App() {
         >
           <div className="app-layout">
             <OfflineOverlay />
-            <Sidebar onOpenRestockModal={() => openRestockModal('')} />
+            <Sidebar
+              onOpenRestockModal={() => openRestockModal('')}
+              pendingCreditCount={pendingCreditDebtorsCount}
+            />
             <div className="main-content">
               <TopNav title="" />
               <Routes>
@@ -160,6 +179,7 @@ function App() {
                 {hasPremium('voucherNCF') && (
                   <Route path="/voucher-pos" element={<VoucherPOS salesHistory={salesHistory} setSalesHistory={setSalesHistory} inventory={inventory} />} />
                 )}
+                <Route path="/quotes" element={<Quotes inventory={inventory} customers={customers} showToast={showToast} />} />
                 <Route path="/sales-history" element={<SalesHistory salesHistory={salesHistory} inventory={inventory} showToast={showToast} />} />
                 <Route path="/cash-register" element={<CashRegister salesHistory={salesHistory} setSalesHistory={setSalesHistory} showToast={showToast} />} />
                 <Route path="/inventory" element={<Inventory inventory={inventory} setInventory={setInventory} suppliers={sortedSuppliers} showToast={showToast} />} />
@@ -191,7 +211,28 @@ function App() {
                     />
                   }
                 />
-                <Route path="/customers" element={<Customers customers={customers} setCustomers={setCustomers} inventory={inventory} salesHistory={salesHistory} showToast={showToast} />} />
+                <Route
+                  path="/customers"
+                  element={
+                    <Customers
+                      customers={customers}
+                      setCustomers={setCustomers}
+                      inventory={inventory}
+                      salesHistory={salesHistory}
+                      showToast={showToast}
+                    />
+                  }
+                />
+                <Route
+                  path="/credit-accounts"
+                  element={
+                    <CreditAccounts
+                      customers={customers}
+                      salesHistory={salesHistory}
+                      showToast={showToast}
+                    />
+                  }
+                />
                 {hasPremium('multiCashier') && <Route path="/staff" element={<Staff showToast={showToast} />} />}
                 {hasFeature('mechanics') && <Route path="/mechanics-dashboard" element={<MechanicDashboard />} />}
                 {hasFeature('cellphoneRepairs') && (
@@ -234,7 +275,7 @@ function App() {
                   bottom: '32px',
                   left: '50%',
                   transform: 'translateX(-50%)',
-                  background: toast.type === 'success' ? '#10B981' : toast.type === 'error' ? '#EF4444' : '#6366F1',
+                  background: toast.type === 'success' ? 'var(--accent-success)' : toast.type === 'error' ? 'var(--accent-danger)' : 'var(--accent-primary)',
                   color: 'white',
                   padding: '12px 24px',
                   borderRadius: '12px',

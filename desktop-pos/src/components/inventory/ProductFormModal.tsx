@@ -5,7 +5,7 @@ import SupplierSelect from '../suppliers/SupplierSelect';
 import { generateUniqueBarcode } from '../../utils/barcodeUtils';
 import { createScanDetector, classifyScannedPayload, extractProductNameFromQr } from '../../utils/scanDetector';
 import { useBusiness } from '../../context/BusinessContext';
-import { getCategoriesStorageKey, predictCategory } from '../../config/businessTypes';
+import { getCategoriesStorageKey, predictCategory, UNIT_OF_MEASURE_OPTIONS } from '../../config/businessTypes';
 
 export interface Product {
   id?: string;
@@ -21,6 +21,16 @@ export interface Product {
   stock: number | '';
   minStock: number | '';
   expirationDate?: string;
+  batchNumber?: string;
+  activeIngredient?: string;
+  requiresPrescription?: boolean;
+  vehicleCompatibility?: string;
+  brand?: string;
+  imeiSerial?: string;
+  warrantyDays?: number | '';
+  size?: string;
+  color?: string;
+  unitOfMeasure?: string;
   location?: string;
   imageUrl?: string;
   unitsPerPackage?: number | '';
@@ -37,7 +47,7 @@ interface ProductFormModalProps {
 }
 
 const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, onSave, initialData, suppliers = [], existingCodes = [], onOpenBarcodeModal }) => {
-  const { config } = useBusiness();
+  const { config, hasFeature } = useBusiness();
   const categoriesKey = getCategoriesStorageKey(config.id);
   const productLabel = config.labels.product;
   const [isCategoryOpen, setIsCategoryOpen] = useState(false);
@@ -58,6 +68,16 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
     stock: '',
     minStock: 5,
     expirationDate: '',
+    batchNumber: '',
+    activeIngredient: '',
+    requiresPrescription: false,
+    vehicleCompatibility: '',
+    brand: '',
+    imeiSerial: '',
+    warrantyDays: '',
+    size: '',
+    color: '',
+    unitOfMeasure: 'Unidad',
     location: '',
     imageUrl: '',
     unitsPerPackage: 1
@@ -76,7 +96,27 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
     setCategories(loadedCats);
 
     if (initialData) {
-      setFormData(initialData);
+      setFormData({
+        unitOfMeasure: 'Unidad',
+        batchNumber: '',
+        activeIngredient: '',
+        requiresPrescription: false,
+        vehicleCompatibility: '',
+        brand: '',
+        imeiSerial: '',
+        warrantyDays: '',
+        size: '',
+        color: '',
+        ...initialData,
+        stock:
+          initialData.stock !== '' && initialData.stock !== undefined && initialData.stock !== null
+            ? Math.max(0, Number(initialData.stock) || 0)
+            : '',
+        minStock:
+          initialData.minStock !== '' && initialData.minStock !== undefined && initialData.minStock !== null
+            ? Math.max(0, Number(initialData.minStock) || 0)
+            : 1,
+      });
     } else {
       setFormData({
         name: '',
@@ -91,6 +131,16 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
         stock: '',
         minStock: 5,
         expirationDate: '',
+        batchNumber: '',
+        activeIngredient: '',
+        requiresPrescription: false,
+        vehicleCompatibility: '',
+        brand: '',
+        imeiSerial: '',
+        warrantyDays: '',
+        size: '',
+        color: '',
+        unitOfMeasure: 'Unidad',
         location: '',
         imageUrl: '',
         unitsPerPackage: 1
@@ -204,13 +254,23 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
         referenceCode: String(formData.referenceCode ?? '').trim(),
         category: formData.category || 'General',
         supplier: formData.supplier || '',
-        price: safeNum(formData.price, 0),
-        priceFrequent: safeNum(formData.priceFrequent, 0),
-        priceWholesale: safeNum(formData.priceWholesale, 0),
-        costPrice: safeNum(formData.costPrice, 0),
-        stock: safeNum(formData.stock, 0),
-        minStock: safeNum(formData.minStock, 5),
+        price: Math.max(0, safeNum(formData.price, 0)),
+        priceFrequent: Math.max(0, safeNum(formData.priceFrequent, 0)),
+        priceWholesale: Math.max(0, safeNum(formData.priceWholesale, 0)),
+        costPrice: Math.max(0, safeNum(formData.costPrice, 0)),
+        stock: Math.max(0, safeNum(formData.stock, 0)),
+        minStock: Math.max(0, safeNum(formData.minStock, 1)),
         expirationDate: formData.expirationDate || '',
+        batchNumber: String(formData.batchNumber ?? '').trim(),
+        activeIngredient: String(formData.activeIngredient ?? '').trim(),
+        requiresPrescription: Boolean(formData.requiresPrescription),
+        vehicleCompatibility: String(formData.vehicleCompatibility ?? '').trim(),
+        brand: String(formData.brand ?? '').trim(),
+        imeiSerial: String(formData.imeiSerial ?? '').trim(),
+        warrantyDays: safeNum(formData.warrantyDays, 0),
+        size: String(formData.size ?? '').trim(),
+        color: String(formData.color ?? '').trim(),
+        unitOfMeasure: String(formData.unitOfMeasure || 'Unidad').trim() || 'Unidad',
         location: (formData.location || '').trim(),
         imageUrl: formData.imageUrl || '',
         unitsPerPackage: safeNum(formData.unitsPerPackage, 1)
@@ -264,7 +324,9 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
 
   const parseNumberInput = (value: string) => {
     if (value === '') return '';
-    return parseFloat(value);
+    const parsed = parseFloat(value);
+    if (!Number.isFinite(parsed)) return '';
+    return Math.max(0, parsed);
   };
 
   return createPortal(
@@ -389,7 +451,7 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
                             padding: '10px 12px',
                             cursor: 'pointer',
                             color: formData.category === cat ? 'var(--accent-primary)' : 'var(--text-primary)',
-                            background: formData.category === cat ? 'rgba(99, 102, 241, 0.1)' : 'transparent',
+                            background: formData.category === cat ? 'var(--accent-primary-light)' : 'transparent',
                             transition: 'background 0.2s',
                             display: 'flex',
                             justifyContent: 'space-between',
@@ -452,86 +514,80 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
               />
             </div>
 
-            {/* PRECIOS Y COSTO */}
-            <div style={{ padding: '16px', background: 'var(--bg-app)', borderRadius: '12px', border: '1px solid var(--border-medium)' }}>
-              <h4 style={{ margin: '0 0 16px 0', fontSize: '0.95rem', color: 'var(--text-primary)' }}>Niveles de Precio</h4>
+            {/* PRECIOS Y COSTO (separado por líneas finas sin caja anidada) */}
+            <div style={{ paddingTop: '14px', borderTop: '1px solid var(--border-light)' }}>
+              <h4 style={{ margin: '0 0 12px 0', fontSize: '0.88rem', fontWeight: 700, color: 'var(--text-primary)' }}>Niveles de Precio</h4>
               
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '16px', marginBottom: '16px' }}>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Precio de Costo ($)</label>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '12px', marginBottom: '12px' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Precio de Costo ($)</label>
                   <input 
                     type="number" step="0.01" min="0"
                     value={formData.costPrice}
                     onChange={e => setFormData({...formData, costPrice: parseNumberInput(e.target.value)})}
                     onWheel={(e) => e.currentTarget.blur()}
                     placeholder="0.00"
-                    style={{ background: 'var(--bg-card)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '10px 12px', borderRadius: 'var(--radius-md)', outline: 'none' }} 
+                    style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }} 
                   />
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--accent-primary)' }}>Precio Normal ($)</label>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--accent-primary)' }}>Precio Normal ($)</label>
                   <input 
                     type="number" step="0.01" min="0" required
                     value={formData.price}
                     onChange={e => setFormData({...formData, price: parseNumberInput(e.target.value)})}
                     onWheel={(e) => e.currentTarget.blur()}
                     placeholder="0.00"
-                    style={{ background: 'var(--bg-card)', border: '1px solid var(--accent-primary)', color: 'var(--text-primary)', padding: '10px 12px', borderRadius: 'var(--radius-md)', outline: 'none' }} 
+                    style={{ background: 'var(--bg-app)', border: '1px solid var(--accent-primary)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }} 
                   />
                 </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '16px' }}>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Cliente Frecuente ($)</label>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '12px' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Cliente Frecuente ($)</label>
                   <input 
                     type="number" step="0.01" min="0"
                     value={formData.priceFrequent}
                     onChange={e => setFormData({...formData, priceFrequent: parseNumberInput(e.target.value)})}
                     onWheel={(e) => e.currentTarget.blur()}
                     placeholder="Opcional"
-                    style={{ background: 'var(--bg-card)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '10px 12px', borderRadius: 'var(--radius-md)', outline: 'none' }} 
+                    style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }} 
                   />
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{config.labels.wholesalePrice} ($)</label>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{config.labels.wholesalePrice} ($)</label>
                   <input 
                     type="number" step="0.01" min="0"
                     value={formData.priceWholesale}
                     onChange={e => setFormData({...formData, priceWholesale: parseNumberInput(e.target.value)})}
                     onWheel={(e) => e.currentTarget.blur()}
                     placeholder="Opcional"
-                    style={{ background: 'var(--bg-card)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '10px 12px', borderRadius: 'var(--radius-md)', outline: 'none' }} 
+                    style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }} 
                   />
                 </div>
               </div>
 
-              {/* Banner de Margen de Ganancia (respecto al normal) */}
+              {/* Margen de Ganancia */}
               {typeof formData.costPrice === 'number' && typeof formData.price === 'number' && formData.costPrice > 0 && formData.price > 0 && (() => {
                 const margin = ((formData.price - formData.costPrice) / formData.price) * 100;
                 const profit = formData.price - formData.costPrice;
                 const isGood = margin >= 30;
                 const isWarning = margin >= 15 && margin < 30;
-                const color = isGood ? 'var(--accent-success)' : isWarning ? '#f59e0b' : 'var(--accent-danger)';
+                const color = isGood ? 'var(--accent-success)' : isWarning ? 'var(--accent-warning)' : 'var(--accent-danger)';
                 return (
                   <div style={{
-                    marginTop: '16px',
-                    padding: '12px 16px',
-                    borderRadius: 'var(--radius-md)',
-                    background: `${color}15`,
-                    border: `1px solid ${color}40`,
+                    marginTop: '10px',
+                    paddingTop: '10px',
+                    borderTop: '1px solid var(--border-light)',
                     display: 'flex',
                     justifyContent: 'space-between',
                     alignItems: 'center',
-                    transition: 'all 0.3s ease'
                   }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <div style={{ width: '8px', height: '8px', borderRadius: '50%', background: color }} />
-                      <span style={{ fontSize: '0.85rem', fontWeight: 600, color }}>
-                        Margen Normal: {margin.toFixed(1)}%
-                      </span>
-                    </div>
-                    <span style={{ fontSize: '0.85rem', fontWeight: 700, color }}>
+                    <span style={{ fontSize: '0.83rem', fontWeight: 700, color }}>
+                      Margen Normal: {margin.toFixed(1)}%
+                    </span>
+                    <span style={{ fontSize: '0.83rem', fontWeight: 700, color, fontVariantNumeric: 'tabular-nums' }}>
                       +${profit.toFixed(2)} / unidad
                     </span>
                   </div>
@@ -539,12 +595,182 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
               })()}
             </div>
 
+            {/* Campos específicos según el tipo de negocio */}
+            {(hasFeature('vehicleCompatibility') ||
+              hasFeature('imeiWarranty') ||
+              hasFeature('expirationBatch') ||
+              hasFeature('pharmacyRx') ||
+              hasFeature('apparelVariants') ||
+              hasFeature('fractionalUnits')) && (
+              <div style={{ paddingTop: '14px', borderTop: '1px solid var(--border-light)', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <h4 style={{ margin: 0, fontSize: '0.88rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                  Datos de {config.label}
+                </h4>
+
+                {/* Repuestos: Compatibilidad de Vehículo y Marca */}
+                {hasFeature('vehicleCompatibility') && (
+                  <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr', gap: '12px' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Compatibilidad / Vehículo</label>
+                      <input
+                        type="text"
+                        value={formData.vehicleCompatibility || ''}
+                        onChange={e => setFormData({ ...formData, vehicleCompatibility: e.target.value })}
+                        placeholder="Ej. Toyota Corolla 2016-2022"
+                        style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Marca</label>
+                      <input
+                        type="text"
+                        value={formData.brand || ''}
+                        onChange={e => setFormData({ ...formData, brand: e.target.value })}
+                        placeholder="Ej. Bosch, NGK, Denso"
+                        style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Celulares: IMEI / Serie y Garantía */}
+                {hasFeature('imeiWarranty') && (
+                  <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr', gap: '12px' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>IMEI / Número de Serie</label>
+                      <input
+                        type="text"
+                        value={formData.imeiSerial || ''}
+                        onChange={e => setFormData({ ...formData, imeiSerial: e.target.value })}
+                        placeholder="Opcional (15 dígitos o serie)"
+                        style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Garantía (días)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        value={formData.warrantyDays ?? ''}
+                        onChange={e => setFormData({ ...formData, warrantyDays: parseNumberInput(e.target.value) })}
+                        onWheel={(e) => e.currentTarget.blur()}
+                        placeholder="Ej. 30, 90, 365"
+                        style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Ropa: Talla, Color y Marca */}
+                {hasFeature('apparelVariants') && (
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '12px' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Talla / Número</label>
+                      <input
+                        type="text"
+                        value={formData.size || ''}
+                        onChange={e => setFormData({ ...formData, size: e.target.value })}
+                        placeholder="Ej. M, XL, 42"
+                        style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Color</label>
+                      <input
+                        type="text"
+                        value={formData.color || ''}
+                        onChange={e => setFormData({ ...formData, color: e.target.value })}
+                        placeholder="Ej. Azul marino"
+                        style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Marca</label>
+                      <input
+                        type="text"
+                        value={formData.brand || ''}
+                        onChange={e => setFormData({ ...formData, brand: e.target.value })}
+                        placeholder="Opcional"
+                        style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Farmacia / Colmado: Fecha de Vencimiento y Lote */}
+                {hasFeature('expirationBatch') && (
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Fecha de Vencimiento</label>
+                      <input
+                        type="date"
+                        value={formData.expirationDate || ''}
+                        onChange={e => setFormData({ ...formData, expirationDate: e.target.value })}
+                        style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Número de Lote</label>
+                      <input
+                        type="text"
+                        value={formData.batchNumber || ''}
+                        onChange={e => setFormData({ ...formData, batchNumber: e.target.value })}
+                        placeholder="Ej. LOT-2026-A"
+                        style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Farmacia: Principio Activo y Receta */}
+                {hasFeature('pharmacyRx') && (
+                  <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr', gap: '12px', alignItems: 'end' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Principio Activo / Laboratorio</label>
+                      <input
+                        type="text"
+                        value={formData.activeIngredient || ''}
+                        onChange={e => setFormData({ ...formData, activeIngredient: e.target.value })}
+                        placeholder="Ej. Paracetamol 500mg / Bayer"
+                        style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }}
+                      />
+                    </div>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '0.84rem', fontWeight: 600, color: 'var(--text-primary)', padding: '9px 0', cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(formData.requiresPrescription)}
+                        onChange={e => setFormData({ ...formData, requiresPrescription: e.target.checked })}
+                        style={{ accentColor: 'var(--accent-primary)', width: '16px', height: '16px' }}
+                      />
+                      Requiere receta médica
+                    </label>
+                  </div>
+                )}
+
+                {/* Colmado / Ferretería / General: Unidad de Medida */}
+                {hasFeature('fractionalUnits') && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Unidad de Medida (permite decimales en libras, kilos, metros)</label>
+                    <select
+                      value={formData.unitOfMeasure || 'Unidad'}
+                      onChange={e => setFormData({ ...formData, unitOfMeasure: e.target.value })}
+                      style={{ background: 'var(--bg-app)', border: '1px solid var(--border-medium)', color: 'var(--text-primary)', padding: '9px 12px', borderRadius: 'var(--radius-sm)', outline: 'none' }}
+                    >
+                      {UNIT_OF_MEASURE_OPTIONS.map(opt => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Stock + Stock Mínimo */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', paddingTop: '14px', borderTop: '1px solid var(--border-light)' }}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                 <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Stock Inicial (Cant.)</label>
                 <input 
-                  type="number" min="0"
+                  type="number" min="0" step={hasFeature('fractionalUnits') ? '0.01' : '1'}
                   value={formData.stock}
                   onChange={e => setFormData({...formData, stock: parseNumberInput(e.target.value)})}
                   onWheel={(e) => e.currentTarget.blur()}
