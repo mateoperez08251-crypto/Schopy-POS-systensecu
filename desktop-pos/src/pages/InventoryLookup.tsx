@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Search,
@@ -56,8 +56,12 @@ const getTimestamp = (p: any): number => {
   return Number.isNaN(parsed) ? 0 : parsed;
 };
 
+const ES_COLLATOR = new Intl.Collator('es', { sensitivity: 'base', numeric: true });
+const LOOKUP_SEARCH_KEYS = ['name', 'code', 'referenceCode', 'supplier', 'category', 'location'];
+const LOOKUP_VISIBLE_LIMIT = 120;
+
 const cmpName = (a: any, b: any) =>
-  String(a?.name || '').localeCompare(String(b?.name || ''), 'es', { sensitivity: 'base', numeric: true });
+  ES_COLLATOR.compare(String(a?.name || ''), String(b?.name || ''));
 
 const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast }) => {
   const { userData } = useAuth();
@@ -68,6 +72,7 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
   const countInputRef = useRef<HTMLInputElement>(null);
 
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [stockFilter, setStockFilter] = useState<'all' | 'out' | 'low' | 'ok'>('all');
   const [categoryFilter, setCategoryFilter] = useState('');
   const [supplierFilter, setSupplierFilter] = useState('');
@@ -116,11 +121,10 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
     return [...set].sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
   }, [inventory]);
 
-  // Escáner global (1D vs QR) + tecla ESC segura para volver atrás y buscar otro producto
-  useEffect(() => {
-    const detector = createScanDetector();
-
-    const onKeyDown = (e: KeyboardEvent) => {
+  // Escáner global (1D vs QR) + tecla ESC segura (listener montado una sola vez)
+  const lookupScanRef = useRef<ReturnType<typeof createScanDetector> | null>(null);
+  const lookupKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  lookupKeyDownRef.current = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         if (selectedId) {
@@ -151,7 +155,8 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
       }
       if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
 
-      const { code: scanned } = detector.push(e.key, e.timeStamp);
+      if (!lookupScanRef.current) lookupScanRef.current = createScanDetector();
+      const { code: scanned } = lookupScanRef.current.push(e.key, e.timeStamp);
       if (!scanned) return;
 
       e.preventDefault();
@@ -176,11 +181,13 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
         setNotFoundBarcode(scanned);
         if (showToast) showToast(`Código "${scanned}" no está registrado en inventario.`, 'error');
       }
-    };
+  };
 
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [inventory, selectedId, searchTerm, notFoundBarcode, stockFilter, categoryFilter, supplierFilter, showToast]);
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => lookupKeyDownRef.current(e);
+    window.addEventListener('keydown', listener);
+    return () => window.removeEventListener('keydown', listener);
+  }, []);
 
   const getMinStock = (p: any): number => {
     const raw = p?.minStock;
@@ -188,10 +195,10 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
     return Math.max(0, Number(raw) || 0);
   };
 
-  // Filtrado y ordenamiento (A-Z para explorar el catálogo; por relevancia al buscar)
-  const filteredProducts = useMemo(() => {
-    let list = [...inventory];
-
+  // Pre-filtrado estable para aprovechar al 100% el caché de smartSearch
+  const baseFilteredProducts = useMemo(() => {
+    if (!categoryFilter && !supplierFilter && stockFilter === 'all') return inventory;
+    let list = inventory;
     if (categoryFilter) {
       list = list.filter((p) => String(p.category || '').trim() === categoryFilter);
     }
@@ -213,16 +220,21 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
         return s > 0 && s >= m;
       });
     }
+    return list;
+  }, [inventory, stockFilter, categoryFilter, supplierFilter]);
 
-    const hasSearch = searchTerm.trim().length > 0;
-    if (hasSearch) {
-      list = smartSearch(list, searchTerm, ['name', 'code', 'referenceCode', 'supplier', 'category', 'location']);
-      if (sortBy === 'name-asc') {
-        return list;
-      }
+  // Filtrado y ordenamiento (A-Z para explorar el catálogo; por relevancia al buscar)
+  const filteredProducts = useMemo(() => {
+    const hasSearch = deferredSearchTerm.trim().length > 0;
+    const list = hasSearch
+      ? smartSearch(baseFilteredProducts, deferredSearchTerm, LOOKUP_SEARCH_KEYS)
+      : baseFilteredProducts;
+
+    if (hasSearch && sortBy === 'name-asc') {
+      return list;
     }
 
-    list.sort((a, b) => {
+    return [...list].sort((a, b) => {
       switch (sortBy) {
         case 'name-asc':
           return cmpName(a, b);
@@ -241,19 +253,12 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
         case 'price-desc':
           return (Number(b.price) || 0) - (Number(a.price) || 0) || cmpName(a, b);
         case 'location-asc':
-          return (
-            String(a.location || 'zzz').localeCompare(String(b.location || 'zzz'), 'es', {
-              sensitivity: 'base',
-              numeric: true,
-            }) || cmpName(a, b)
-          );
+          return ES_COLLATOR.compare(String(a.location || 'zzz'), String(b.location || 'zzz')) || cmpName(a, b);
         default:
           return cmpName(a, b);
       }
     });
-
-    return list;
-  }, [inventory, searchTerm, stockFilter, categoryFilter, supplierFilter, sortBy]);
+  }, [baseFilteredProducts, deferredSearchTerm, sortBy]);
 
   const stats = useMemo(() => {
     let out = 0;
@@ -596,7 +601,7 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
                 </p>
               </div>
             ) : (
-              filteredProducts.slice(0, 250).map((p) => {
+              filteredProducts.slice(0, LOOKUP_VISIBLE_LIMIT).map((p) => {
                 const stock = Number(p.stock) || 0;
                 const minStock = Number(p.minStock) || 5;
                 const isOut = stock <= 0;

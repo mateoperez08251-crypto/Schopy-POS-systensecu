@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useDeferredValue } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Search, ShoppingCart, Trash2, Plus, Minus, CreditCard, Banknote, PauseCircle, PlayCircle, Printer, Tag, X, Calendar, MapPin, StickyNote, FileText, History, Wrench, Mic, MicOff, ChevronDown, ChevronUp, Phone, UserPlus, Car, ShieldCheck, Truck, ClipboardList } from 'lucide-react';
@@ -33,6 +33,20 @@ import {
 import { roundMoney } from '../utils/money';
 
 const MAX_CUSTOMER_SUGGESTIONS = 6;
+const MAX_DROPDOWN_PRODUCTS = 40;
+const POS_SEARCH_KEYS = [
+  'name',
+  'code',
+  'referenceCode',
+  'category',
+  'vehicleCompatibility',
+  'imeiSerial',
+  'activeIngredient',
+  'batchNumber',
+  'size',
+  'color',
+  'brand',
+];
 
 const CustomPriceBadge = () => (
   <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '1px 6px', borderRadius: '4px', background: 'var(--accent-success-light)', color: 'var(--accent-success)', fontSize: '0.7rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
@@ -179,13 +193,14 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     [selectedCustomer, salesHistory]
   );
 
+  const deferredClientName = useDeferredValue(clientName);
   const customerSuggestions = useMemo(() => {
-    const term = normalizeString(clientName);
+    const term = normalizeString(deferredClientName);
     if (!term) return [];
     return customers
       .filter(c => normalizeString(c.name || '').includes(term) || normalizeString(c.documentId || '').includes(term) || normalizeString(c.phone || '').includes(term))
       .slice(0, MAX_CUSTOMER_SUGGESTIONS);
-  }, [customers, clientName]);
+  }, [customers, deferredClientName]);
 
   const selectCustomer = (customer: any) => {
     setSelectedCustomerId(customer.id);
@@ -261,25 +276,18 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const clientNameInputRef = useRef<HTMLInputElement>(null);
+  const deferredSearchTerm = useDeferredValue(searchTerm);
+
+  const categoryFilteredInventory = useMemo(
+    () => (selectedCategory === 'Todos' ? inventory : inventory.filter(p => p.category === selectedCategory)),
+    [inventory, selectedCategory]
+  );
 
   // Motor de búsqueda inteligente ultra-rápido y tolerante a fallos (incluye atributos por rubro)
   const filteredProducts = useMemo(() => {
-    if (searchTerm.trim() === '') return [];
-    const items = selectedCategory === 'Todos' ? inventory : inventory.filter(p => p.category === selectedCategory);
-    return smartSearch(items, searchTerm, [
-      'name',
-      'code',
-      'referenceCode',
-      'category',
-      'vehicleCompatibility',
-      'imeiSerial',
-      'activeIngredient',
-      'batchNumber',
-      'size',
-      'color',
-      'brand',
-    ]);
-  }, [inventory, selectedCategory, searchTerm]);
+    if (deferredSearchTerm.trim() === '') return [];
+    return smartSearch(categoryFilteredInventory, deferredSearchTerm, POS_SEARCH_KEYS);
+  }, [categoryFilteredInventory, deferredSearchTerm]);
 
   const taxRatePercent = userData?.taxRate !== undefined ? Number(userData.taxRate) : 16;
   const pricing = useMemo(
@@ -307,8 +315,8 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     setTimeout(() => searchInputRef.current?.focus(), 0);
   };
 
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
+  const keyDownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keyDownHandlerRef.current = (e: KeyboardEvent) => {
       if (e.key === 'F2') {
         e.preventDefault();
         searchInputRef.current?.focus();
@@ -358,19 +366,24 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
         if (document.activeElement === searchInputRef.current && searchTerm.trim() !== '') {
           e.preventDefault();
           const trimmed = searchTerm.trim();
-          if (filteredProducts.length > 0) {
+          // Garantía para escáneres USB rápidos: si el usuario presionó Enter antes del render diferido, evaluar en vivo.
+          const liveMatches =
+            deferredSearchTerm === searchTerm
+              ? filteredProducts
+              : smartSearch(categoryFilteredInventory, trimmed, POS_SEARCH_KEYS);
+          if (liveMatches.length > 0) {
             if (isBarcodeLikeQuery(trimmed)) {
-              const exact = findExactBarcodeMatch(filteredProducts, trimmed);
+              const exact = findExactBarcodeMatch(liveMatches, trimmed);
               if (exact) {
                 selectProductForEntry(exact);
-              } else if (filteredProducts.length === 1) {
-                selectProductForEntry(filteredProducts[0]);
+              } else if (liveMatches.length === 1) {
+                selectProductForEntry(liveMatches[0]);
               } else {
                 setPosAlert({ message: `El código "${trimmed}" no está registrado exactamente en el inventario.`, type: 'error' });
                 searchInputRef.current?.select();
               }
             } else {
-              selectProductForEntry(filteredProducts[0]);
+              selectProductForEntry(liveMatches[0]);
             }
           } else {
             // Código o producto no registrado: mostrar aviso claro y NUNCA abrir cobro ni elegir otro artículo.
@@ -390,10 +403,13 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
           handleCheckoutTrigger();
         }
       }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [cart, pendingItem, pendingQuantity, pendingPrice, isCheckoutOpen, isPaymentModalOpen, modifierItem, showCustomerList, checkoutStep, paymentMethod, amountReceived, isCreditSaleMode, creditDownPayment, total, filteredProducts, searchTerm, repairsEnabled, clientName, saleNote, effectiveCompanyId, isVoucherMode, saleDate]);
+  };
+
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => keyDownHandlerRef.current(e);
+    window.addEventListener('keydown', listener);
+    return () => window.removeEventListener('keydown', listener);
+  }, []);
 
   // --- Servicio técnico: cobrar órdenes de reparación en el POS ---
   const addRepairToCart = (order?: RepairOrder) => {
@@ -1789,39 +1805,46 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
                     })() : filteredProducts.length === 0 ? (
                       <div style={{ padding: '14px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.84rem' }}>No se encontraron productos</div>
                     ) : (
-                      filteredProducts.map(product => {
-                        const extraInfo = [
-                          product.vehicleCompatibility || '',
-                          product.size ? `Talla ${product.size}` : '',
-                          product.color || '',
-                          product.imeiSerial ? `IMEI ${product.imeiSerial}` : '',
-                          product.expirationDate ? `Vence ${String(product.expirationDate).slice(0, 10)}` : '',
-                        ].filter(Boolean);
-                        const unitTag = product.unitOfMeasure && product.unitOfMeasure !== 'Unidad' ? ` ${product.unitOfMeasure}` : '';
-                        return (
-                        <div
-                          key={product.id}
-                          onClick={() => selectProductForEntry(product)}
-                          style={{ padding: '9px 14px', borderBottom: '1px solid var(--border-light)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', background: 'var(--pos-surface)' }}
-                          onMouseEnter={e => e.currentTarget.style.background = 'var(--pos-row-hover)'}
-                          onMouseLeave={e => e.currentTarget.style.background = 'var(--pos-surface)'}
-                        >
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontWeight: 700, fontSize: '0.86rem', color: 'var(--text-primary)' }}>{product.name}</div>
-                            <div className="pos-num" style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
-                              {getLocationLabel(product)} — Stock: <strong style={{ color: (product.stock || 0) <= 5 ? 'var(--accent-warning)' : 'var(--text-secondary)' }}>{product.stock || 0}{unitTag}</strong>
-                              {extraInfo.length > 0 && ` — ${extraInfo.join(' / ')}`}
+                      <>
+                        {filteredProducts.slice(0, MAX_DROPDOWN_PRODUCTS).map(product => {
+                          const extraInfo = [
+                            product.vehicleCompatibility || '',
+                            product.size ? `Talla ${product.size}` : '',
+                            product.color || '',
+                            product.imeiSerial ? `IMEI ${product.imeiSerial}` : '',
+                            product.expirationDate ? `Vence ${String(product.expirationDate).slice(0, 10)}` : '',
+                          ].filter(Boolean);
+                          const unitTag = product.unitOfMeasure && product.unitOfMeasure !== 'Unidad' ? ` ${product.unitOfMeasure}` : '';
+                          return (
+                          <div
+                            key={product.id}
+                            onClick={() => selectProductForEntry(product)}
+                            style={{ padding: '9px 14px', borderBottom: '1px solid var(--border-light)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', background: 'var(--pos-surface)' }}
+                            onMouseEnter={e => e.currentTarget.style.background = 'var(--pos-row-hover)'}
+                            onMouseLeave={e => e.currentTarget.style.background = 'var(--pos-surface)'}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontWeight: 700, fontSize: '0.86rem', color: 'var(--text-primary)' }}>{product.name}</div>
+                              <div className="pos-num" style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                                {getLocationLabel(product)} — Stock: <strong style={{ color: (product.stock || 0) <= 5 ? 'var(--accent-warning)' : 'var(--text-secondary)' }}>{product.stock || 0}{unitTag}</strong>
+                                {extraInfo.length > 0 && ` — ${extraInfo.join(' / ')}`}
+                              </div>
+                            </div>
+                            <div style={{ textAlign: 'right', flexShrink: 0, marginLeft: '12px' }}>
+                              <div className="pos-num" style={{ fontWeight: 800, color: 'var(--pos-accent-text)', fontSize: '0.88rem' }}>
+                                {currency}{getPrice(product, priceLevel).toFixed(2)}
+                              </div>
+                              {getCustomPrice(product) !== null && <CustomPriceBadge />}
                             </div>
                           </div>
-                          <div style={{ textAlign: 'right', flexShrink: 0, marginLeft: '12px' }}>
-                            <div className="pos-num" style={{ fontWeight: 800, color: 'var(--pos-accent-text)', fontSize: '0.88rem' }}>
-                              {currency}{getPrice(product, priceLevel).toFixed(2)}
-                            </div>
-                            {getCustomPrice(product) !== null && <CustomPriceBadge />}
+                          );
+                        })}
+                        {filteredProducts.length > MAX_DROPDOWN_PRODUCTS && (
+                          <div style={{ padding: '7px 14px', textAlign: 'center', fontSize: '0.74rem', color: 'var(--text-muted)', background: 'var(--pos-strip-bg)' }}>
+                            Mostrando {MAX_DROPDOWN_PRODUCTS} de {filteredProducts.length} resultados — escribe más letras para afinar
                           </div>
-                        </div>
-                        );
-                      })
+                        )}
+                      </>
                     )}
                   </div>
                 )}

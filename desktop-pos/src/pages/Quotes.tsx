@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ClipboardList,
@@ -54,6 +54,7 @@ const Quotes: React.FC<QuotesProps> = ({ inventory, customers, showToast }) => {
 
   // Filtros de listado
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [statusFilter, setStatusFilter] = useState<QuoteFilterStatus>('all');
   const [exactDate, setExactDate] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
@@ -66,6 +67,8 @@ const Quotes: React.FC<QuotesProps> = ({ inventory, customers, showToast }) => {
   const [validDays, setValidDays] = useState<number>(15);
   const [quoteNote, setQuoteNote] = useState('');
   const [productQuery, setProductQuery] = useState('');
+  const deferredProductQuery = useDeferredValue(productQuery);
+  const deferredClientName = useDeferredValue(clientName);
   const [draftItems, setDraftItems] = useState<any[]>([]);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -83,7 +86,7 @@ const Quotes: React.FC<QuotesProps> = ({ inventory, customers, showToast }) => {
     q.status === 'pending' && Boolean(q.validUntil) && q.validUntil < todayIso;
 
   const filteredQuotes = useMemo(() => {
-    const qNorm = normalizeString(searchTerm.trim());
+    const qNorm = normalizeString(deferredSearchTerm.trim());
     return quotes.filter((q) => {
       const expired = isExpiredQuote(q);
       if (statusFilter === 'pending' && (q.status !== 'pending' || expired)) return false;
@@ -103,7 +106,7 @@ const Quotes: React.FC<QuotesProps> = ({ inventory, customers, showToast }) => {
       }
       return true;
     });
-  }, [quotes, searchTerm, statusFilter, exactDate, todayIso]);
+  }, [quotes, deferredSearchTerm, statusFilter, exactDate, todayIso]);
 
   const selectedQuote = useMemo(
     () => filteredQuotes.find((q) => q.id === selectedQuoteId) || filteredQuotes[0] || null,
@@ -127,17 +130,17 @@ const Quotes: React.FC<QuotesProps> = ({ inventory, customers, showToast }) => {
   }, [quotes, todayIso]);
 
   const productMatches = useMemo(() => {
-    if (!productQuery.trim()) return [];
-    return smartSearch(inventory, productQuery, ['name', 'code', 'referenceCode', 'category']).slice(0, 8);
-  }, [inventory, productQuery]);
+    if (!deferredProductQuery.trim()) return [];
+    return smartSearch(inventory, deferredProductQuery, ['name', 'code', 'referenceCode', 'category']).slice(0, 8);
+  }, [inventory, deferredProductQuery]);
 
   const customerMatches = useMemo(() => {
-    const q = normalizeString(clientName.trim());
+    const q = normalizeString(deferredClientName.trim());
     if (!q) return [];
     return customers
       .filter((c) => normalizeString(c.name || '').includes(q) || normalizeString(c.documentId || '').includes(q))
       .slice(0, 5);
-  }, [customers, clientName]);
+  }, [customers, deferredClientName]);
 
   const draftSubtotal = useMemo(
     () => addMoney(...draftItems.map((it) => calcLineTotal(it.price, it.quantity, it.discount || 0))),

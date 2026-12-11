@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useDeferredValue, useMemo, useState, useEffect } from 'react';
 import { Search, Plus, Filter, Edit, Building2, Mail, Phone, MapPin, Truck, FileText, Trash2, PackageSearch, AlertTriangle, X, ArrowUpDown } from 'lucide-react';
 import SupplierFormModal from '../components/suppliers/SupplierFormModal';
 import { store } from '../services/store';
@@ -21,6 +21,7 @@ const Suppliers: React.FC<SuppliersProps> = ({
   showToast,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingSupplier, setEditingSupplier] = useState<any>(null);
   const [showFilters, setShowFilters] = useState(false);
@@ -142,7 +143,7 @@ const Suppliers: React.FC<SuppliersProps> = ({
   };
 
   const filteredSuppliers = useMemo(() => {
-    let list = filterSuppliers(suppliers, searchTerm);
+    let list = filterSuppliers(suppliers, deferredSearchTerm);
     if (statusFilter !== 'all') {
       list = list.filter((s) => (s.status || 'Activo') === statusFilter);
     }
@@ -173,7 +174,7 @@ const Suppliers: React.FC<SuppliersProps> = ({
       }
       return String(a.name || '').localeCompare(String(b.name || ''), 'es', { sensitivity: 'base', numeric: true });
     });
-  }, [suppliers, searchTerm, statusFilter, categoryFilter, onlyWithDebt, onlyLowStock, sortBy, stockStatsBySupplier]);
+  }, [suppliers, deferredSearchTerm, statusFilter, categoryFilter, onlyWithDebt, onlyLowStock, sortBy, stockStatsBySupplier]);
 
   return (
     <div style={{ padding: '24px', maxWidth: '1200px', margin: '0 auto', width: '100%' }}>

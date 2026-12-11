@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
@@ -65,6 +65,7 @@ const PAYMENT_FILTER_OPTIONS = [
 ];
 
 type StatusFilter = 'all' | 'cash' | 'credit_pending' | 'credit_paid' | 'returned';
+const SALES_ROWS_PER_PAGE = 80;
 
 interface SalesHistoryProps {
   salesHistory: any[];
@@ -76,6 +77,8 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
   const navigate = useNavigate();
   const searchRef = useRef<HTMLInputElement>(null);
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
+  const [visibleRows, setVisibleRows] = useState(SALES_ROWS_PER_PAGE);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [paymentFilter, setPaymentFilter] = useState<string>('all');
   const [dateFrom, setDateFrom] = useState('');
@@ -349,49 +352,67 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
     }
   };
 
+  useEffect(() => {
+    setVisibleRows((prev) => (prev === SALES_ROWS_PER_PAGE ? prev : SALES_ROWS_PER_PAGE));
+  }, [deferredSearchTerm, statusFilter, paymentFilter, dateFrom, dateTo]);
+
+  // Pre-normalizar el texto buscable una sola vez por historial (evita miles de normalizeString por tecla)
+  const indexedSales = useMemo(
+    () =>
+      salesHistory.map((sale) => ({
+        sale,
+        searchBlob: normalizeString(
+          [
+            sale.id,
+            sale.ncf,
+            sale.client || 'Público General',
+            sale.clientRnc,
+            sale.clientPhone,
+            sale.note,
+            ...(Array.isArray(sale.items) ? sale.items.map((i: any) => i.name) : []),
+          ]
+            .filter(Boolean)
+            .join(' ')
+        ),
+        dateKey: String(sale.date || (sale.createdAt ? sale.createdAt.split('T')[0] : '')).slice(0, 10),
+      })),
+    [salesHistory]
+  );
+
   const filteredSales = useMemo(() => {
-    const q = normalizeString(searchTerm.trim());
-    return salesHistory.filter((sale) => {
-      if (q) {
-        const haystack = [
-          sale.id,
-          sale.ncf,
-          sale.client || 'Público General',
-          sale.clientRnc,
-          sale.clientPhone,
-          sale.note,
-          ...(Array.isArray(sale.items) ? sale.items.map((i: any) => i.name) : []),
-        ];
-        if (!haystack.some((h) => normalizeString(String(h || '')).includes(q))) return false;
-      }
+    const q = normalizeString(deferredSearchTerm.trim());
+    const out: any[] = [];
+    for (let i = 0; i < indexedSales.length; i++) {
+      const { sale, searchBlob, dateKey } = indexedSales[i];
+      if (q && !searchBlob.includes(q)) continue;
 
       if (dateFrom || dateTo) {
-        const sDate = String(sale.date || (sale.createdAt ? sale.createdAt.split('T')[0] : '')).slice(0, 10);
-        if (sDate) {
-          if (dateFrom && sDate < dateFrom) return false;
-          if (dateTo && sDate > dateTo) return false;
+        if (dateKey) {
+          if (dateFrom && dateKey < dateFrom) continue;
+          if (dateTo && dateKey > dateTo) continue;
         }
       }
 
       if (paymentFilter !== 'all') {
         const isCred = isCreditSale(sale);
-        if (paymentFilter === 'Crédito' && !isCred) return false;
-        if (paymentFilter !== 'Crédito' && String(sale.paymentMethod || '') !== paymentFilter) return false;
+        if (paymentFilter === 'Crédito' && !isCred) continue;
+        if (paymentFilter !== 'Crédito' && String(sale.paymentMethod || '') !== paymentFilter) continue;
       }
 
       if (statusFilter === 'cash') {
-        if (sale.status === 'returned' || isCreditSale(sale)) return false;
+        if (sale.status === 'returned' || isCreditSale(sale)) continue;
       } else if (statusFilter === 'credit_pending') {
-        if (sale.status === 'returned' || !isCreditSale(sale) || getSaleBalanceDue(sale) <= 0) return false;
+        if (sale.status === 'returned' || !isCreditSale(sale) || getSaleBalanceDue(sale) <= 0) continue;
       } else if (statusFilter === 'credit_paid') {
-        if (sale.status === 'returned' || !isCreditSale(sale) || getSaleBalanceDue(sale) > 0) return false;
+        if (sale.status === 'returned' || !isCreditSale(sale) || getSaleBalanceDue(sale) > 0) continue;
       } else if (statusFilter === 'returned') {
-        if (sale.status !== 'returned') return false;
+        if (sale.status !== 'returned') continue;
       }
 
-      return true;
-    });
-  }, [salesHistory, searchTerm, dateFrom, dateTo, paymentFilter, statusFilter]);
+      out.push(sale);
+    }
+    return out;
+  }, [indexedSales, deferredSearchTerm, dateFrom, dateTo, paymentFilter, statusFilter]);
 
   const activeSale = useMemo(
     () => filteredSales.find((s) => s.id === activeSaleId) || filteredSales[0] || null,
@@ -652,7 +673,7 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
             </thead>
             {filteredSales.length > 0 && (
               <tbody>
-                {filteredSales.map((sale) => {
+                {filteredSales.slice(0, visibleRows).map((sale) => {
                   const isChecked = selectedIds.includes(sale.id);
                   const isActive = activeSale?.id === sale.id;
                   const credit = isCreditSale(sale) && sale.status !== 'returned';
@@ -773,6 +794,17 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
               </tbody>
             )}
           </table>
+
+          {filteredSales.length > visibleRows && (
+            <div style={{ padding: '12px 16px', borderTop: '1px solid var(--border-light)', display: 'flex', justifyContent: 'center', gap: '10px', background: 'var(--pos-strip-bg)' }}>
+              <button type="button" className="btn btn-outline" onClick={() => setVisibleRows((r) => r + SALES_ROWS_PER_PAGE)}>
+                Mostrar más (+{Math.min(SALES_ROWS_PER_PAGE, filteredSales.length - visibleRows)})
+              </button>
+              <button type="button" className="btn btn-outline" onClick={() => setVisibleRows(filteredSales.length)}>
+                Mostrar todas ({filteredSales.length})
+              </button>
+            </div>
+          )}
 
           {filteredSales.length === 0 && (
             <div className="pos-cart-empty">

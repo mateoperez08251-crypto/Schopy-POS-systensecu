@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useDeferredValue, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Search, Plus, Filter, MoreVertical, User, Mail, Phone, MapPin, Users, FileText, Tag, CreditCard } from 'lucide-react';
 import CustomerFormModal from '../components/customers/CustomerFormModal';
@@ -24,6 +24,7 @@ const Customers = ({
   const { userData, companyId, currentUser } = useAuth();
   const currency = userData?.currency || '$';
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<any | null>(null);
   const [statusFilter, setStatusFilter] = useState('Todos');
@@ -103,14 +104,19 @@ const Customers = ({
     if (showToast) showToast('Precios únicos guardados', 'success');
   };
 
-  const filteredCustomers = customers.filter(c => {
-    const matchesSearch =
-      String(c.name || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-      String(c.documentId || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-      String(c.phone || '').toLowerCase().includes(searchTerm.toLowerCase());
-    if (!matchesSearch) return false;
-    return statusFilter === 'Todos' || c.status === statusFilter;
-  });
+  const filteredCustomers = useMemo(() => {
+    const q = deferredSearchTerm.trim().toLowerCase();
+    return customers.filter(c => {
+      if (q) {
+        const matchesSearch =
+          String(c.name || '').toLowerCase().includes(q) ||
+          String(c.documentId || '').toLowerCase().includes(q) ||
+          String(c.phone || '').toLowerCase().includes(q);
+        if (!matchesSearch) return false;
+      }
+      return statusFilter === 'Todos' || c.status === statusFilter;
+    });
+  }, [customers, deferredSearchTerm, statusFilter]);
 
   return (
     <div style={{ padding: '24px', maxWidth: '1200px', margin: '0 auto', width: '100%' }}>

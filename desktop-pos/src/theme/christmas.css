@@ -10,7 +10,8 @@
   position: fixed;
   inset: 0;
   pointer-events: none;
-  z-index: 40; /* por debajo de modales (>=1000) y toasts */
+  z-index: 40;
+  /* por debajo de modales (>=1000) y toasts */
   overflow: hidden;
 }
 
@@ -21,6 +22,7 @@
 
 /* Ocultar decoración al imprimir o mientras hay un modal de cobro abierto */
 @media print {
+
   .seasonal-layer,
   .seasonal-garland-wrap,
   .golden-greeting,
@@ -30,10 +32,9 @@
   }
 }
 
-body.theme-christmas:has(.checkout-modal-overlay) .seasonal-layer {
-  opacity: 0;
-  transition: opacity 0.2s ease;
-}
+
+/* Nota: los modales de cobro tienen z-index >= 1000 sobre .seasonal-layer (z-index: 40);
+   evitamos body:has(...) para no re-evaluar selectores globales en cada cambio del DOM al escribir. */
 
 /* ── Adornos 3D SVG flotantes en los bordes vacíos ───────────────────────── */
 .seasonal-float-item {
@@ -75,6 +76,7 @@ body.theme-christmas:has(.checkout-modal-overlay) .seasonal-layer {
 }
 
 @media (max-width: 1180px) {
+
   .seasonal-float--tl,
   .seasonal-float--bl {
     left: 6px;
@@ -82,9 +84,12 @@ body.theme-christmas:has(.checkout-modal-overlay) .seasonal-layer {
 }
 
 @keyframes seasonalFloat {
-  0%, 100% {
+
+  0%,
+  100% {
     transform: translateY(0) rotate(-3deg);
   }
+
   50% {
     transform: translateY(-10px) rotate(3deg);
   }
@@ -140,13 +145,29 @@ body:not(.dark-mode) .golden-script-text {
 }
 
 @keyframes goldenSway {
-  0%, 100% { transform: rotate(-4deg); }
-  50% { transform: rotate(4deg); }
+
+  0%,
+  100% {
+    transform: rotate(-4deg);
+  }
+
+  50% {
+    transform: rotate(4deg);
+  }
 }
 
 @keyframes sparklePulse {
-  0%, 100% { opacity: 0.95; transform: scale(1); }
-  50% { opacity: 0.35; transform: scale(0.72); }
+
+  0%,
+  100% {
+    opacity: 0.95;
+    transform: scale(1);
+  }
+
+  50% {
+    opacity: 0.35;
+    transform: scale(0.72);
+  }
 }
 
 /* ── Guirnalda de luces colgantes bajo la barra superior ─────────────────── */
@@ -172,8 +193,15 @@ body:not(.dark-mode) .golden-script-text {
 }
 
 @keyframes seasonalTwinkle {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.42; }
+
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.42;
+  }
 }
 
 /* ── Barra lateral: tarjeta logo + ramita de pino + montículo de nieve ───── */

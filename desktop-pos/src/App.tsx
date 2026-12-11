@@ -94,7 +94,7 @@ function App() {
   useEffect(() => {
     const stopLanSync = initDataSyncSubsystem();
     const stopBackupSchedule = startAutoBackupSchedule(5 * 60 * 1000);
-    triggerAutoBackup(2500);
+    triggerAutoBackup(20_000);
     return () => {
       stopLanSync();
       stopBackupSchedule();
@@ -163,7 +163,7 @@ function App() {
               pendingCreditCount={pendingCreditDebtorsCount}
             />
             <div className="main-content">
-              <TopNav title="" />
+              <TopNav title="" inventory={inventory} />
               <Routes>
                 <Route path="/" element={<Dashboard />} />
                 <Route path="/pos" element={<POS salesHistory={salesHistory} setSalesHistory={setSalesHistory} inventory={inventory} />} />
@@ -283,17 +283,19 @@ function App() {
               </div>
             )}
 
-            <RestockModal
-              isOpen={isRestockModalOpen}
-              onClose={() => {
-                setIsRestockModalOpen(false);
-                setRestockInitialSearch('');
-              }}
-              inventory={inventory}
-              suppliers={sortedSuppliers}
-              initialSearch={restockInitialSearch}
-              showToast={showToast}
-            />
+            {isRestockModalOpen && (
+              <RestockModal
+                isOpen={isRestockModalOpen}
+                onClose={() => {
+                  setIsRestockModalOpen(false);
+                  setRestockInitialSearch('');
+                }}
+                inventory={inventory}
+                suppliers={sortedSuppliers}
+                initialSearch={restockInitialSearch}
+                showToast={showToast}
+              />
+            )}
             <InteractiveGuideOverlay />
           </div>
         </VoiceAssistantProvider>

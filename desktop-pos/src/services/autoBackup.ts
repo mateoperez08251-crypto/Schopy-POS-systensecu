@@ -56,9 +56,15 @@ const STATS_META_KEY = 'schopy_auto_backup_stats_v2';
 const MAX_CHUNK_CHARS = 700_000;
 const BATCH_LIMIT = 450;
 const MAX_LOCALSTORAGE_AUDIT_SNAPSHOT = 300;
+const AUTO_BACKUP_DEBOUNCE_MS = 30_000;
+const AUTO_BACKUP_MIN_COOLDOWN_MS = 60_000;
 
 let backupTimeout: ReturnType<typeof setTimeout> | null = null;
 let intervalId: ReturnType<typeof setInterval> | null = null;
+let lastAutoDiskBackupAt = 0;
+let inFlightBackup: Promise<{ success: boolean; timestamp: string; savedPath?: string | null }> | null = null;
+
+const yieldToMain = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 export interface BackupStats {
   timestamp: string;
@@ -216,7 +222,8 @@ export function bootstrapPersistence(): void {
     cloud: createFirestoreCloudMirror(),
     onLocalWrite: () => {
       markDiskSavedNow();
-      triggerAutoBackup(2500);
+      // SQLite WAL persiste cada cambio al instante (< 1 ms); el archivo JSON de respaldo se agrupa en segundo plano
+      triggerAutoBackup(AUTO_BACKUP_DEBOUNCE_MS);
     },
   });
 
@@ -225,7 +232,7 @@ export function bootstrapPersistence(): void {
   // Cuando una PC Secundaria guarda algo en la PC Principal por LAN, la Principal programa su respaldo local/nube
   registerRemoteLanWriteHook(() => {
     if (isMasterCloudBackupNode()) {
-      triggerAutoBackup(3500);
+      triggerAutoBackup(AUTO_BACKUP_DEBOUNCE_MS);
     }
   });
 }
@@ -344,133 +351,173 @@ export const performBackupNow = async (
   companyId?: string,
   forcedBy?: string
 ): Promise<{ success: boolean; timestamp: string; savedPath?: string | null }> => {
-  const now = new Date().toISOString();
-  try {
-    const targetCompanyId = getCompanyId(companyId);
-    const rawData = await collectAllData();
+  if (!forcedBy) {
+    if (inFlightBackup) return inFlightBackup;
+    const elapsed = Date.now() - lastAutoDiskBackupAt;
+    if (lastAutoDiskBackupAt > 0 && elapsed < AUTO_BACKUP_MIN_COOLDOWN_MS) {
+      return { success: true, timestamp: new Date().toISOString() };
+    }
+  }
 
-    const inventory = rawData.inventory || [];
-    const sales = rawData.sales || [];
-    const customers = rawData.customers || [];
-    const suppliers = rawData.suppliers || [];
-    const settings = getLocalStoreSettings();
+  const run = (async (): Promise<{ success: boolean; timestamp: string; savedPath?: string | null }> => {
+    const now = new Date().toISOString();
+    try {
+      const targetCompanyId = getCompanyId(companyId);
+      const rawData = await collectAllData();
+      if (!forcedBy) await yieldToMain();
 
-    // Seguridad: un respaldo automático nunca sobrescribe uno bueno con inventario o ventas vacíos
-    if (!forcedBy) {
-      const prev = getLastBackupInfo();
-      if (prev) {
-        if ((inventory.length === 0 && prev.inventoryCount > 0) || (sales.length === 0 && prev.salesCount > 0)) {
-          console.warn('Respaldo automático omitido: los datos actuales están vacíos y el respaldo anterior no.');
-          return { success: false, timestamp: now };
+      const inventory = rawData.inventory || [];
+      const sales = rawData.sales || [];
+      const customers = rawData.customers || [];
+      const suppliers = rawData.suppliers || [];
+      const settings = getLocalStoreSettings();
+
+      // Seguridad: un respaldo automático nunca sobrescribe uno bueno con inventario o ventas vacíos
+      if (!forcedBy) {
+        const prev = getLastBackupInfo();
+        if (prev) {
+          if ((inventory.length === 0 && prev.inventoryCount > 0) || (sales.length === 0 && prev.salesCount > 0)) {
+            console.warn('Respaldo automático omitido: los datos actuales están vacíos y el respaldo anterior no.');
+            return { success: false, timestamp: now };
+          }
         }
       }
-    }
 
-    const author =
-      forcedBy || auth.currentUser?.email || (auth.currentUser ? 'Usuario Cloud' : 'Sistema Schopy POS');
+      const author =
+        forcedBy || auth.currentUser?.email || (auth.currentUser ? 'Usuario Cloud' : 'Sistema Schopy POS');
 
-    const stats = {
-      inventoryCount: inventory.length,
-      salesCount: sales.length,
-      customersCount: customers.length,
-      suppliersCount: suppliers.length,
-    };
-
-    const fullSnapshot = {
-      version: '3.2',
-      timestamp: now,
-      backedUpBy: author,
-      companyId: targetCompanyId,
-      autoBackup: !forcedBy,
-      stats,
-      collections: rawData,
-      settings,
-    };
-
-    // 1. CAPA 1: Archivo JSON visible en Documentos\SchopyPOS\Respaldos\ (sin re-volcar SQLite innecesariamente)
-    let savedPath: string | null = null;
-    try {
-      const saved = await saveExportedFileToDisk(
-        'Respaldos',
-        'Schopy_Respaldo_Automatico_Reciente.json',
-        JSON.stringify(fullSnapshot, null, 2),
-        'application/json'
-      );
-      savedPath = saved.savedPath;
-    } catch (diskErr) {
-      console.warn('No se pudo escribir respaldo automático en disco:', diskErr);
-    }
-
-    // Metadatos ligeros en localStorage (cap de audit_logs en snapshot rápido para no saturar 5 MB)
-    try {
-      localStorage.removeItem('schopy_pre_restore_backup');
-      const lightStats = { timestamp: now, backedUpBy: author, stats, savedPath };
-      localStorage.setItem(STATS_META_KEY, JSON.stringify(lightStats));
-      localStorage.setItem('schopy_last_auto_backup', now);
-
-      const compactSnapshot = {
-        ...fullSnapshot,
-        collections: {
-          ...rawData,
-          audit_logs: (rawData.audit_logs || []).slice(-MAX_LOCALSTORAGE_AUDIT_SNAPSHOT),
-        },
-      };
-      const jsonStr = JSON.stringify(compactSnapshot);
-      if (jsonStr.length < 1_200_000) {
-        localStorage.setItem('schopy_auto_backup_latest', jsonStr);
-      } else {
-        localStorage.removeItem('schopy_auto_backup_latest');
-      }
-
-      const historyRaw = localStorage.getItem('schopy_backup_history');
-      const history: any[] = historyRaw ? JSON.parse(historyRaw) : [];
-      history.unshift({
-        timestamp: now,
+      const stats = {
         inventoryCount: inventory.length,
         salesCount: sales.length,
+        customersCount: customers.length,
+        suppliersCount: suppliers.length,
+      };
+
+      const fullSnapshot = {
+        version: '3.2',
+        timestamp: now,
         backedUpBy: author,
-      });
-      localStorage.setItem('schopy_backup_history', JSON.stringify(history.slice(0, 10)));
-    } catch (localErr) {
-      console.warn('Advertencia guardando metadatos en localStorage:', localErr);
-    }
+        companyId: targetCompanyId,
+        autoBackup: !forcedBy,
+        stats,
+        collections: rawData,
+        settings,
+      };
 
-    // 2. CAPA 2: Guardado unidireccional en Firebase (solo PC Principal / Única)
-    const canUploadAuto = isMasterCloudBackupNode() || Boolean(forcedBy);
-    const cloudDue = Boolean(forcedBy) || Date.now() - lastCloudUpload >= CLOUD_MIN_INTERVAL_MS;
-    if (canUploadAuto && auth.currentUser && navigator.onLine && cloudDue) {
+      // JSON compacto en respaldos automáticos: mitad de tamaño, doble velocidad y sin pausar el hilo principal
+      const serializedSnapshot = forcedBy
+        ? JSON.stringify(fullSnapshot, null, 2)
+        : JSON.stringify(fullSnapshot);
+
+      if (!forcedBy) await yieldToMain();
+
+      // 1. CAPA 1: Archivo JSON visible en Documentos\SchopyPOS\Respaldos\ (texto directo por IPC)
+      let savedPath: string | null = null;
       try {
-        await uploadBackupToCloud(
-          getBackupDocId(targetCompanyId),
-          {
-            timestamp: now,
-            backedUpBy: author,
-            autoBackup: !forcedBy,
-            companyId: targetCompanyId,
-            stats,
-            settings,
-          },
-          rawData
+        const saved = await saveExportedFileToDisk(
+          'Respaldos',
+          'Schopy_Respaldo_Automatico_Reciente.json',
+          serializedSnapshot,
+          'application/json'
         );
-        lastCloudUpload = Date.now();
-      } catch (cloudErr) {
-        console.log('Respaldo guardado en disco local (nube pospuesta):', cloudErr);
-        if (forcedBy) return { success: false, timestamp: now, savedPath };
+        savedPath = saved.savedPath;
+        if (!forcedBy) lastAutoDiskBackupAt = Date.now();
+      } catch (diskErr) {
+        console.warn('No se pudo escribir respaldo automático en disco:', diskErr);
       }
-    }
 
-    return { success: true, timestamp: now, savedPath };
-  } catch (error) {
-    console.error('Error general durante el respaldo automático:', error);
-    return { success: false, timestamp: now };
+      // Metadatos ligeros en localStorage (evitar segundo JSON.stringify si ya excede el límite)
+      try {
+        localStorage.removeItem('schopy_pre_restore_backup');
+        const lightStats = { timestamp: now, backedUpBy: author, stats, savedPath };
+        localStorage.setItem(STATS_META_KEY, JSON.stringify(lightStats));
+        localStorage.setItem('schopy_last_auto_backup', now);
+
+        if (!forcedBy && serializedSnapshot.length < 1_200_000) {
+          localStorage.setItem('schopy_auto_backup_latest', serializedSnapshot);
+        } else if ((rawData.audit_logs?.length || 0) > MAX_LOCALSTORAGE_AUDIT_SNAPSHOT) {
+          const compactJson = JSON.stringify({
+            ...fullSnapshot,
+            collections: {
+              ...rawData,
+              audit_logs: (rawData.audit_logs || []).slice(-MAX_LOCALSTORAGE_AUDIT_SNAPSHOT),
+            },
+          });
+          if (compactJson.length < 1_200_000) {
+            localStorage.setItem('schopy_auto_backup_latest', compactJson);
+          } else {
+            localStorage.removeItem('schopy_auto_backup_latest');
+          }
+        } else {
+          localStorage.removeItem('schopy_auto_backup_latest');
+        }
+
+        const historyRaw = localStorage.getItem('schopy_backup_history');
+        const history: any[] = historyRaw ? JSON.parse(historyRaw) : [];
+        history.unshift({
+          timestamp: now,
+          inventoryCount: inventory.length,
+          salesCount: sales.length,
+          backedUpBy: author,
+        });
+        localStorage.setItem('schopy_backup_history', JSON.stringify(history.slice(0, 10)));
+      } catch (localErr) {
+        console.warn('Advertencia guardando metadatos en localStorage:', localErr);
+      }
+
+      // 2. CAPA 2: Guardado unidireccional en Firebase (solo PC Principal / Única)
+      const canUploadAuto = isMasterCloudBackupNode() || Boolean(forcedBy);
+      const cloudDue = Boolean(forcedBy) || Date.now() - lastCloudUpload >= CLOUD_MIN_INTERVAL_MS;
+      if (canUploadAuto && auth.currentUser && navigator.onLine && cloudDue) {
+        try {
+          await uploadBackupToCloud(
+            getBackupDocId(targetCompanyId),
+            {
+              timestamp: now,
+              backedUpBy: author,
+              autoBackup: !forcedBy,
+              companyId: targetCompanyId,
+              stats,
+              settings,
+            },
+            rawData
+          );
+          lastCloudUpload = Date.now();
+        } catch (cloudErr) {
+          console.log('Respaldo guardado en disco local (nube pospuesta):', cloudErr);
+          if (forcedBy) return { success: false, timestamp: now, savedPath };
+        }
+      }
+
+      return { success: true, timestamp: now, savedPath };
+    } catch (error) {
+      console.error('Error general durante el respaldo automático:', error);
+      return { success: false, timestamp: now };
+    }
+  })();
+
+  if (!forcedBy) {
+    inFlightBackup = run;
+    try {
+      return await run;
+    } finally {
+      if (inFlightBackup === run) inFlightBackup = null;
+    }
   }
+  return run;
 };
 
-export const triggerAutoBackup = (delayMs: number = 3000) => {
+export const triggerAutoBackup = (delayMs: number = AUTO_BACKUP_DEBOUNCE_MS) => {
   if (backupTimeout) clearTimeout(backupTimeout);
-  backupTimeout = setTimeout(async () => {
-    await performBackupNow();
-  }, delayMs);
+  const remainingCooldown =
+    lastAutoDiskBackupAt > 0
+      ? Math.max(0, AUTO_BACKUP_MIN_COOLDOWN_MS - (Date.now() - lastAutoDiskBackupAt))
+      : 0;
+  const effectiveDelay = Math.max(delayMs, remainingCooldown);
+  backupTimeout = setTimeout(() => {
+    backupTimeout = null;
+    void performBackupNow();
+  }, effectiveDelay);
 };
 
 export const startAutoBackupSchedule = (intervalMs: number = 5 * 60 * 1000): (() => void) => {

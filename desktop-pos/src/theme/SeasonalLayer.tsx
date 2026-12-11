@@ -7,7 +7,7 @@ import './christmas.css';
  * - Adornos 3D SVG de vidrio (rubí, oro, cristal escarchado, esmeralda) y caja de regalo 3D en los márgenes
  * - pointer-events: none en toda la capa para no bloquear jamás un clic
  */
-const MAX_FLAKES = 72;
+const MAX_FLAKES = 40;
 
 interface Flake {
   x: number;
@@ -140,7 +140,8 @@ const SeasonalLayer: React.FC<{ reduceMotion: boolean }> = ({ reduceMotion }) =>
 
     let width = 0;
     let height = 0;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // Canvas decorativo a escala 1x y 20fps: mismo efecto visual suave con mínima carga GPU/CPU
+    const dpr = 1;
 
     const resize = () => {
       width = window.innerWidth;
@@ -190,7 +191,7 @@ const SeasonalLayer: React.FC<{ reduceMotion: boolean }> = ({ reduceMotion }) =>
 
     let raf = 0;
     let last = 0;
-    const FRAME_MS = 1000 / 30;
+    const FRAME_MS = 1000 / 20;
 
     const loop = (ts: number) => {
       raf = requestAnimationFrame(loop);

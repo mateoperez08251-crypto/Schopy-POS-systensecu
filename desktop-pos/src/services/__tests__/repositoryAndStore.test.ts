@@ -342,5 +342,62 @@ describe('Consolidated Repository, Typed Store & ACID Batch Seam', () => {
     expect(cached[0].name).toBe('Caché Local');
     expect(statusHistory[statusHistory.length - 1]).toBe(false);
   });
+
+  it('patches local cache incrementally after executeBatch without re-listing, skips onLocalWrite for audit_logs, and invalidates on notifyReload', async () => {
+    const baseTransport = createMemoryTransport({
+      seed: {
+        inventory: [
+          { id: 'p1', companyId: 'c1', name: 'Aceite 20W50', stock: 10, price: 300 },
+          { id: 'p2', companyId: 'c1', name: 'Bujía', stock: 5, price: 120 },
+        ],
+      },
+    });
+    const listSpy = vi.spyOn(baseTransport, 'list');
+    const onLocalWriteSpy = vi.fn();
+
+    const repo = createRepository({
+      getTransport: () => baseTransport,
+      onLocalWrite: onLocalWriteSpy,
+    });
+    const store = createPosStore(() => repo);
+
+    const observed: any[][] = [];
+    const unsub = store.inventory.subscribe('c1', (items) => {
+      observed.push(items);
+    });
+    // Esperar hidratación inicial
+    await vi.waitFor(() => expect(observed.length).toBe(1));
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    // 1. Escritura pura en audit_logs NO debe disparar onLocalWrite ni re-leer inventario
+    await store.auditLogs.log({
+      companyId: 'c1',
+      userId: 'u1',
+      userName: 'Cajero',
+      action: 'Prueba',
+      details: 'Detalle',
+      severity: 'info',
+    });
+    expect(onLocalWriteSpy).not.toHaveBeenCalled();
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Ajuste de stock + actualización + borrado parchean la caché sin re-llamar transport.list()
+    await store.inventory.adjustStock('p1', -3);
+    await store.inventory.update('p1', { name: 'Aceite 20W50 Galón' });
+    await store.inventory.remove('p2');
+
+    expect(onLocalWriteSpy).toHaveBeenCalledTimes(3);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    const latest = observed[observed.length - 1];
+    expect(latest).toHaveLength(1);
+    expect(latest[0]).toMatchObject({ id: 'p1', name: 'Aceite 20W50 Galón', stock: 7 });
+
+    // 3. notifyReload invalida la caché y fuerza relectura limpia desde el transporte
+    repo.notifyReload('inventory');
+    await vi.waitFor(() => expect(listSpy).toHaveBeenCalledTimes(2));
+
+    unsub();
+  });
 });
 

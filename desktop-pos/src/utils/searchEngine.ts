@@ -71,32 +71,49 @@ export function findExactBarcodeMatch<T extends Record<string, any>>(
 
 /**
  * Distancia Damerau-Levenshtein (cuenta transposiciones adyacentes como "gmoa" -> "goma" como 1 solo error).
+ * Usa un buffer plano reutilizable para evitar miles de asignaciones de arreglos durante la búsqueda.
  */
+let dlBuffer = new Int32Array(256);
+
 export function levenshtein(a: string, b: string): number {
   const an = a.length;
   const bn = b.length;
   if (an === 0) return bn;
   if (bn === 0) return an;
 
-  const matrix = Array.from({ length: bn + 1 }, () => new Array(an + 1).fill(0));
-  for (let i = 0; i <= an; i++) matrix[0][i] = i;
-  for (let j = 0; j <= bn; j++) matrix[j][0] = j;
+  const cols = an + 1;
+  const needed = (bn + 1) * cols;
+  if (dlBuffer.length < needed) {
+    dlBuffer = new Int32Array(needed * 2);
+  }
+  const m = dlBuffer;
+
+  for (let i = 0; i <= an; i++) m[i] = i;
+  for (let j = 1; j <= bn; j++) m[j * cols] = j;
 
   for (let j = 1; j <= bn; j++) {
+    const row = j * cols;
+    const prevRow = (j - 1) * cols;
+    const prevPrevRow = (j - 2) * cols;
+    const bj = b.charCodeAt(j - 1);
+    const bjPrev = j > 1 ? b.charCodeAt(j - 2) : -1;
+
     for (let i = 1; i <= an; i++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      let val = Math.min(
-        matrix[j - 1][i - 1] + cost,
-        matrix[j][i - 1] + 1,
-        matrix[j - 1][i] + 1
-      );
-      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
-        val = Math.min(val, matrix[j - 2][i - 2] + 1);
+      const ai = a.charCodeAt(i - 1);
+      const cost = ai === bj ? 0 : 1;
+      let val = m[prevRow + i - 1] + cost;
+      const ins = m[row + i - 1] + 1;
+      const del = m[prevRow + i] + 1;
+      if (ins < val) val = ins;
+      if (del < val) val = del;
+      if (i > 1 && j > 1 && ai === bjPrev && a.charCodeAt(i - 2) === bj) {
+        const trans = m[prevPrevRow + i - 2] + 1;
+        if (trans < val) val = trans;
       }
-      matrix[j][i] = val;
+      m[row + i] = val;
     }
   }
-  return matrix[bn][an];
+  return m[bn * cols + an];
 }
 
 export interface SearchOptions<T> {
@@ -105,119 +122,217 @@ export interface SearchOptions<T> {
 }
 
 const CODE_FIELD_SET = new Set(['code', 'sku', 'referenceCode', 'id']);
+const ES_COLLATOR = new Intl.Collator('es', { sensitivity: 'base', numeric: true });
 
 interface CachedIndexEntry {
-  mini: MiniSearch;
-  miniPhonetic: MiniSearch;
+  cacheKey: string;
   primaryField: string;
+  textFields: string[];
+  codeFields: string[];
   itemsByIndex: any[];
+  // Nivel 1 (ligero, ~2 ms para 2,250 artículos): siempre disponible
+  codeValuesByIndex: string[][];
   normPrimaryByIndex: string[];
   wordsPrimaryByIndex: string[][];
-  phoneticWordsByIndex: string[][];
   normOtherByIndex: string[];
+  // Nivel 2 (búsqueda difusa/fonética MiniSearch): construido bajo demanda solo cuando Capa 3 corre
+  mini: MiniSearch | null;
+  miniPhonetic: MiniSearch | null;
+  phoneticWordsByIndex: string[][] | null;
 }
 
-// Caché por referencia de arreglo y conjunto de campos: búsqueda instantánea incluso con miles de artículos.
+// Caché rápido O(1) por referencia de arreglo + anillo de respaldo verificado por identidad de elementos
+// para que llamadas como `smartSearch([...inventory], q)` o `.filter(...)` nunca reconstruyan el índice.
 const indexCache = new WeakMap<object, Map<string, CachedIndexEntry>>();
+const RECENT_INDEX_LIMIT = 6;
+const recentIndexEntries: CachedIndexEntry[] = [];
+
+function sameItemReferences(a: any[], b: any[]): boolean {
+  const len = a.length;
+  if (len !== b.length) return false;
+  if (len === 0) return true;
+  if (a[0] !== b[0] || a[len - 1] !== b[len - 1]) return false;
+  for (let i = 1; i < len - 1; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 function getOrBuildIndex<T extends Record<string, any>>(
   items: T[],
   textFields: string[],
+  codeFields: string[],
   primaryField: string
 ): CachedIndexEntry {
-  const cacheKey = `${primaryField}::${textFields.join('|')}`;
+  const cacheKey = `${primaryField}::${textFields.join('|')}::${codeFields.join('|')}`;
   let perArray = indexCache.get(items);
+  if (perArray) {
+    const existing = perArray.get(cacheKey);
+    if (existing && existing.itemsByIndex.length === items.length) {
+      return existing;
+    }
+  }
+
+  // Respaldo exacto: si el llamador pasó una copia superficial `[...items]` con los mismos objetos, reutilizar el índice
+  for (let i = 0; i < recentIndexEntries.length; i++) {
+    const candidate = recentIndexEntries[i];
+    if (candidate.cacheKey === cacheKey && sameItemReferences(candidate.itemsByIndex, items)) {
+      if (!perArray) {
+        perArray = new Map<string, CachedIndexEntry>();
+        indexCache.set(items, perArray);
+      }
+      perArray.set(cacheKey, candidate);
+      return candidate;
+    }
+  }
+
+  const safeFields = textFields.length > 0 ? textFields : [primaryField];
+  const len = items.length;
+  const codeValuesByIndex: string[][] = new Array(len);
+  const normPrimaryByIndex: string[] = new Array(len);
+  const wordsPrimaryByIndex: string[][] = new Array(len);
+  const normOtherByIndex: string[] = new Array(len);
+
+  for (let idx = 0; idx < len; idx++) {
+    const item = items[idx];
+
+    const codes: string[] = [];
+    for (let c = 0; c < codeFields.length; c++) {
+      const val = item?.[codeFields[c]];
+      if (val !== undefined && val !== null) {
+        const lower = String(val).trim().toLowerCase();
+        if (lower) codes.push(lower);
+      }
+    }
+    codeValuesByIndex[idx] = codes;
+
+    const rawPrim = item?.[primaryField];
+    const primStr = rawPrim === undefined || rawPrim === null ? '' : String(rawPrim).trim();
+    const normPrim = normalizeString(primStr);
+    normPrimaryByIndex[idx] = normPrim;
+    wordsPrimaryByIndex[idx] = normPrim ? normPrim.split(' ').filter(Boolean) : [];
+
+    let otherJoined = '';
+    for (let fIdx = 0; fIdx < safeFields.length; fIdx++) {
+      const f = safeFields[fIdx];
+      if (f === primaryField) continue;
+      const val = item?.[f];
+      if (val !== undefined && val !== null) {
+        const s = String(val).trim();
+        if (s) otherJoined = otherJoined ? `${otherJoined} ${s}` : s;
+      }
+    }
+    normOtherByIndex[idx] = otherJoined ? normalizeString(otherJoined) : '';
+  }
+
+  const entry: CachedIndexEntry = {
+    cacheKey,
+    primaryField,
+    textFields: safeFields,
+    codeFields,
+    itemsByIndex: items,
+    codeValuesByIndex,
+    normPrimaryByIndex,
+    wordsPrimaryByIndex,
+    normOtherByIndex,
+    mini: null,
+    miniPhonetic: null,
+    phoneticWordsByIndex: null,
+  };
+
   if (!perArray) {
     perArray = new Map<string, CachedIndexEntry>();
     indexCache.set(items, perArray);
   }
+  perArray.set(cacheKey, entry);
 
-  const existing = perArray.get(cacheKey);
-  if (existing && existing.itemsByIndex.length === items.length) {
-    return existing;
+  recentIndexEntries.unshift(entry);
+  if (recentIndexEntries.length > RECENT_INDEX_LIMIT) {
+    recentIndexEntries.pop();
   }
 
-  const safeFields = textFields.length > 0 ? textFields : [primaryField];
+  return entry;
+}
+
+/**
+ * Construye los índices MiniSearch (normal y fonético) bajo demanda reutilizando textos ya normalizados
+ * (cero `normalize('NFD')` repetido -> ~4x más rápido al construir y buscar).
+ */
+function ensureFuzzyIndex(entry: CachedIndexEntry): {
+  mini: MiniSearch;
+  miniPhonetic: MiniSearch;
+  phoneticWordsByIndex: string[][];
+} {
+  if (entry.mini && entry.miniPhonetic && entry.phoneticWordsByIndex) {
+    return {
+      mini: entry.mini,
+      miniPhonetic: entry.miniPhonetic,
+      phoneticWordsByIndex: entry.phoneticWordsByIndex,
+    };
+  }
+
+  const len = entry.itemsByIndex.length;
 
   const mini = new MiniSearch({
-    fields: safeFields,
+    fields: ['__primary', '__other'],
     idField: '__idx',
-    tokenize: (text) => normalizeString(text).split(' ').filter(Boolean),
+    tokenize: (text) => (text ? text.split(' ').filter(Boolean) : []),
     processTerm: (term) => term || null,
   });
 
   const miniPhonetic = new MiniSearch({
     fields: ['__phPrimary', '__phOther'],
     idField: '__idx',
-    tokenize: (text) => spanishPhonetic(normalizeString(text)).split(' ').filter(Boolean),
+    tokenize: (text) => (text ? spanishPhonetic(text).split(' ').filter(Boolean) : []),
     processTerm: (term) => term || null,
   });
 
-  const normPrimaryByIndex: string[] = new Array(items.length);
-  const wordsPrimaryByIndex: string[][] = new Array(items.length);
-  const phoneticWordsByIndex: string[][] = new Array(items.length);
-  const normOtherByIndex: string[] = new Array(items.length);
+  const phoneticWordsByIndex: string[][] = new Array(len);
+  const docs: Record<string, any>[] = new Array(len);
+  const phoneticDocs: Record<string, any>[] = new Array(len);
 
-  const docs: Record<string, any>[] = new Array(items.length);
-  const phoneticDocs: Record<string, any>[] = new Array(items.length);
-
-  for (let idx = 0; idx < items.length; idx++) {
-    const item = items[idx];
-    const doc: Record<string, any> = { __idx: idx };
-    const otherParts: string[] = [];
-
-    for (const f of safeFields) {
-      const val = item?.[f];
-      const strVal = val === undefined || val === null ? '' : String(val).trim();
-      doc[f] = strVal;
-      if (f !== primaryField && strVal) {
-        otherParts.push(strVal);
-      }
-    }
-
-    const normPrim = normalizeString(doc[primaryField] || '');
-    const normOther = normalizeString(otherParts.join(' '));
-    const primWords = normPrim ? normPrim.split(' ').filter(Boolean) : [];
-    normPrimaryByIndex[idx] = normPrim;
-    wordsPrimaryByIndex[idx] = primWords;
+  for (let idx = 0; idx < len; idx++) {
+    const primWords = entry.wordsPrimaryByIndex[idx];
+    const normPrim = entry.normPrimaryByIndex[idx];
+    const normOther = entry.normOtherByIndex[idx];
     phoneticWordsByIndex[idx] = primWords.map(spanishPhonetic);
-    normOtherByIndex[idx] = normOther;
-
-    docs[idx] = doc;
+    docs[idx] = {
+      __idx: idx,
+      __primary: normPrim,
+      __other: normOther,
+    };
     phoneticDocs[idx] = {
       __idx: idx,
-      __phPrimary: doc[primaryField] || '',
-      __phOther: otherParts.join(' '),
+      __phPrimary: normPrim,
+      __phOther: normOther,
     };
   }
 
   mini.addAll(docs);
   miniPhonetic.addAll(phoneticDocs);
 
-  const entry: CachedIndexEntry = {
-    mini,
-    miniPhonetic,
-    primaryField,
-    itemsByIndex: items,
-    normPrimaryByIndex,
-    wordsPrimaryByIndex,
-    phoneticWordsByIndex,
-    normOtherByIndex,
-  };
-  perArray.set(cacheKey, entry);
-  return entry;
+  entry.mini = mini;
+  entry.miniPhonetic = miniPhonetic;
+  entry.phoneticWordsByIndex = phoneticWordsByIndex;
+
+  return { mini, miniPhonetic, phoneticWordsByIndex };
 }
 
 /**
  * Calcula un bono preciso por similitud real palabra-a-palabra (Damerau-Levenshtein + posición inicial)
  * para que "fintro" ponga FILTRO arriba de NITRO y "gmoa" encuentre GOMA primero.
  */
-function wordClosenessBonus(queryTokens: string[], itemWords: string[]): number {
+function wordClosenessBonus(
+  queryTokens: string[],
+  phoneticQueryTokens: string[],
+  itemWords: string[],
+  itemPhoneticWords?: string[]
+): number {
   if (queryTokens.length === 0 || itemWords.length === 0) return 0;
   let total = 0;
   for (let qtIdx = 0; qtIdx < queryTokens.length; qtIdx++) {
     const qt = queryTokens[qtIdx];
-    const phQt = spanishPhonetic(qt);
+    const phQt = phoneticQueryTokens[qtIdx];
     let bestTokenBonus = 0;
     for (let wIdx = 0; wIdx < itemWords.length; wIdx++) {
       const w = itemWords[wIdx];
@@ -232,7 +347,8 @@ function wordClosenessBonus(queryTokens: string[], itemWords: string[]): number 
         bestTokenBonus = Math.max(bestTokenBonus, Math.round((2100 + sameFirst) * posFactor));
         continue;
       }
-      if (spanishPhonetic(w) === phQt || (phQt.length >= 3 && spanishPhonetic(w).startsWith(phQt))) {
+      const phW = itemPhoneticWords ? itemPhoneticWords[wIdx] : spanishPhonetic(w);
+      if (phW === phQt || (phQt.length >= 3 && phW.startsWith(phQt))) {
         bestTokenBonus = Math.max(bestTokenBonus, Math.round((2200 + sameFirst) * posFactor));
         continue;
       }
@@ -248,6 +364,19 @@ function wordClosenessBonus(queryTokens: string[], itemWords: string[]): number 
     total += bestTokenBonus;
   }
   return total;
+}
+
+function sortAndCollect<T>(
+  scores: Map<number, number>,
+  normPrimaryByIndex: string[],
+  items: T[]
+): T[] {
+  return [...scores.entries()]
+    .sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1];
+      return ES_COLLATOR.compare(normPrimaryByIndex[a[0]], normPrimaryByIndex[b[0]]);
+    })
+    .map(([idx]) => items[idx]);
 }
 
 /**
@@ -279,7 +408,8 @@ export function smartSearch<T extends Record<string, any>>(
   const primaryField = textFields.includes('name') ? 'name' : textFields[0] || strKeys[0] || 'name';
 
   const isCodeQuery = isBarcodeLikeQuery(rawQuery);
-  const index = getOrBuildIndex(items, textFields, primaryField);
+  const hasDigit = /\d/.test(rawLower);
+  const index = getOrBuildIndex(items, textFields, codeFields, primaryField);
   const scores = new Map<number, number>();
 
   const bump = (idx: number, score: number) => {
@@ -290,41 +420,48 @@ export function smartSearch<T extends Record<string, any>>(
   // ---------------------------------------------------------------------------
   // CAPA 1: Coincidencia de códigos (exacta / prefijo) y consultas tipo código de barra
   // ---------------------------------------------------------------------------
-  for (let idx = 0; idx < items.length; idx++) {
-    const item = items[idx];
-    let exactCode = false;
-    let prefixCode = false;
-    let containsCode = false;
+  if (codeFields.length > 0 || isCodeQuery) {
+    const codeValuesByIndex = index.codeValuesByIndex;
+    for (let idx = 0; idx < items.length; idx++) {
+      const codes = codeValuesByIndex[idx];
+      let exactCode = false;
+      let prefixCode = false;
+      let containsCode = false;
 
-    for (const cf of codeFields) {
-      const val = item?.[cf];
-      if (val === undefined || val === null) continue;
-      const lower = String(val).trim().toLowerCase();
-      if (!lower) continue;
-      if (lower === rawLower) {
-        exactCode = true;
-        break;
-      } else if (lower.startsWith(rawLower)) {
-        prefixCode = true;
-      } else if (rawLower.length >= 4 && lower.includes(rawLower)) {
-        containsCode = true;
+      for (let c = 0; c < codes.length; c++) {
+        const lower = codes[c];
+        if (lower === rawLower) {
+          exactCode = true;
+          break;
+        } else if (lower.startsWith(rawLower)) {
+          prefixCode = true;
+        } else if (rawLower.length >= 4 && lower.includes(rawLower)) {
+          containsCode = true;
+        }
       }
-    }
 
-    if (exactCode) {
-      bump(idx, 25000);
-    } else if (prefixCode) {
-      bump(idx, 19000);
-    } else if (isCodeQuery) {
-      if (containsCode && rawLower.length <= 7) {
-        bump(idx, 14000);
-      } else if (rawLower.length <= 6) {
-        const normPrim = index.normPrimaryByIndex[idx];
-        const normOther = index.normOtherByIndex[idx];
-        if (normPrim.includes(normQuery)) {
+      if (exactCode) {
+        bump(idx, 25000);
+      } else if (prefixCode) {
+        // Si la consulta tiene dígitos o formato de código (ej. "GNE09", "7501"), el prefijo de código manda.
+        // Si el usuario escribe solo letras (ej. "g", "gr"), el nombre del producto SIEMPRE va primero:
+        // con 1 sola letra ignoramos prefijos de SKU (evita que "BALANCIN" con código "GNE0985" salga arriba al buscar "g").
+        if (isCodeQuery || hasDigit) {
+          bump(idx, 19000);
+        } else if (rawLower.length >= 2) {
           bump(idx, 11000);
-        } else if (normOther.includes(normQuery)) {
-          bump(idx, 9000);
+        }
+      } else if (isCodeQuery) {
+        if (containsCode && rawLower.length <= 7) {
+          bump(idx, 14000);
+        } else if (rawLower.length <= 6) {
+          const normPrim = index.normPrimaryByIndex[idx];
+          const normOther = index.normOtherByIndex[idx];
+          if (normPrim.includes(normQuery)) {
+            bump(idx, 11000);
+          } else if (normOther.includes(normQuery)) {
+            bump(idx, 9000);
+          }
         }
       }
     }
@@ -332,12 +469,7 @@ export function smartSearch<T extends Record<string, any>>(
 
   // Para códigos de barra / SKUs: NUNCA usar coincidencia difusa
   if (isCodeQuery) {
-    return [...scores.entries()]
-      .sort((a, b) => {
-        if (b[1] !== a[1]) return b[1] - a[1];
-        return index.normPrimaryByIndex[a[0]].localeCompare(index.normPrimaryByIndex[b[0]], 'es', { numeric: true });
-      })
-      .map(([idx]) => items[idx]);
+    return sortAndCollect(scores, index.normPrimaryByIndex, items);
   }
 
   // ---------------------------------------------------------------------------
@@ -356,8 +488,11 @@ export function smartSearch<T extends Record<string, any>>(
     }
 
     if (normPrim.startsWith(normQuery)) {
-      // Ej. "e" -> "EJE...", "ESPEJO..." SIEMPRE primero; "es" -> "ESPEJOS..." primero
-      const closeness = Math.min(400, Math.round((normQuery.length / Math.max(1, normPrim.length)) * 400));
+      // Con 1 sola letra (ej. "g") todos los nombres que inician con "G" empatan en 16000 y se ordenan A-Z limpiamente.
+      // Con 2+ caracteres (ej. "gom") se favorece el nombre más cercano/corto arriba.
+      const closeness = isSingleChar
+        ? 0
+        : Math.min(400, Math.round((normQuery.length / Math.max(1, normPrim.length)) * 400));
       bump(idx, 16000 + closeness);
       continue;
     }
@@ -423,24 +558,28 @@ export function smartSearch<T extends Record<string, any>>(
   // Si es 1 sola letra y ya hay resultados que comienzan con esa letra (en nombre o palabra),
   // devolver esos resultados ordenados por prioridad sin mezclar el resto del abecedario.
   if (isSingleChar && scores.size > 0) {
-    return [...scores.entries()]
-      .sort((a, b) => {
-        if (b[1] !== a[1]) return b[1] - a[1];
-        return index.normPrimaryByIndex[a[0]].localeCompare(index.normPrimaryByIndex[b[0]], 'es', { numeric: true });
-      })
-      .map(([idx]) => items[idx]);
+    return sortAndCollect(scores, index.normPrimaryByIndex, items);
+  }
+
+  // Si ya hay suficientes coincidencias literales fuertes (exacta / prefijo / palabra / multi-palabra),
+  // responder al instante (~1-2 ms) sin invocar el motor difuso/fonético (reservado para errores o pocas coincidencias).
+  let strongLiteralHits = 0;
+  for (const sc of scores.values()) {
+    if (sc >= 12000) {
+      strongLiteralHits += 1;
+      if (strongLiteralHits >= 8) break;
+    }
+  }
+  if (strongLiteralHits >= 8 || (normQuery.length === 2 && scores.size >= 5)) {
+    return sortAndCollect(scores, index.normPrimaryByIndex, items);
   }
 
   // ---------------------------------------------------------------------------
   // CAPA 3: Motor inteligente MiniSearch (fonético exacto + prefijo + fuzzy Levenshtein + BM25)
   // ---------------------------------------------------------------------------
-  const boost: Record<string, number> = {};
-  for (const f of textFields) {
-    if (f === primaryField) boost[f] = 6;
-    else if (f === 'brand' || f === 'vehicleCompatibility') boost[f] = 2;
-    else if (f === 'category' || f === 'supplier') boost[f] = 1.4;
-    else boost[f] = 1.2;
-  }
+  const { mini, miniPhonetic, phoneticWordsByIndex } = ensureFuzzyIndex(index);
+  const phoneticQueryTokens = queryTokens.map(spanishPhonetic);
+  const boost = { __primary: 6, __other: 1.6 };
 
   const fuzzyRule = (term: string) => {
     if (term.length <= 2) return false;
@@ -452,7 +591,7 @@ export function smartSearch<T extends Record<string, any>>(
     // Pasada A: Capa fonética EXACTA/PREFIJO (ej. "aseite" -> "ACEITE", "bateriaa" -> "BATERIA", "pastiya" -> "PASTILLA")
     const phQuery = spanishPhonetic(normQuery);
     if (phQuery.length >= 2) {
-      const phExact = index.miniPhonetic.search(phQuery, {
+      const phExact = miniPhonetic.search(normQuery, {
         boost: { __phPrimary: 6, __phOther: 1.5 },
         prefix: true,
         fuzzy: false,
@@ -460,13 +599,18 @@ export function smartSearch<T extends Record<string, any>>(
       });
       for (const hit of phExact) {
         const idx = Number(hit.id);
-        const bonus = wordClosenessBonus(queryTokens, index.wordsPrimaryByIndex[idx]);
+        const bonus = wordClosenessBonus(
+          queryTokens,
+          phoneticQueryTokens,
+          index.wordsPrimaryByIndex[idx],
+          phoneticWordsByIndex[idx]
+        );
         bump(idx, 9500 + bonus + Math.min(800, hit.score * 30));
       }
     }
 
     // Pasada B: MiniSearch difuso (AND) ponderado con bono Damerau-Levenshtein y letra inicial
-    const strictFuzzy = index.mini.search(normQuery, {
+    const strictFuzzy = mini.search(normQuery, {
       boost,
       prefix: true,
       fuzzy: fuzzyRule,
@@ -474,7 +618,12 @@ export function smartSearch<T extends Record<string, any>>(
     });
     for (const hit of strictFuzzy) {
       const idx = Number(hit.id);
-      const bonus = wordClosenessBonus(queryTokens, index.wordsPrimaryByIndex[idx]);
+      const bonus = wordClosenessBonus(
+        queryTokens,
+        phoneticQueryTokens,
+        index.wordsPrimaryByIndex[idx],
+        phoneticWordsByIndex[idx]
+      );
       bump(idx, 4200 + bonus + Math.min(900, hit.score * 25));
     }
 
@@ -482,15 +631,22 @@ export function smartSearch<T extends Record<string, any>>(
     // Damerau-Levenshtein cuenta intercambios de 2 letras contiguas como distancia 1.
     if (queryTokens.length === 1 && normQuery.length >= 3 && normQuery.length <= 9) {
       const qt = normQuery;
+      const q0 = qt.charCodeAt(0);
+      const q1 = qt.charCodeAt(1);
+      const qLen = qt.length;
       for (let idx = 0; idx < items.length; idx++) {
+        if ((scores.get(idx) || 0) >= 9500) continue;
         const words = index.wordsPrimaryByIndex[idx];
         for (let w = 0; w < words.length; w++) {
           const word = words[w];
-          if (Math.abs(word.length - qt.length) > 1) continue;
+          if (Math.abs(word.length - qLen) > 1) continue;
+          // Filtro rápido: si dist === 1, alguna de las primeras 2 letras debe coincidir
+          const w0 = word.charCodeAt(0);
+          if (w0 !== q0 && w0 !== q1 && (word.length < 2 || word.charCodeAt(1) !== q0)) continue;
           const dist = levenshtein(qt, word);
           if (dist === 1) {
             const firstPosBonus = w === 0 ? 1200 : 0;
-            const sameInitialBonus = word[0] === qt[0] ? 700 : 0;
+            const sameInitialBonus = w0 === q0 ? 700 : 0;
             bump(idx, 7200 + firstPosBonus + sameInitialBonus);
             break;
           }
@@ -500,7 +656,7 @@ export function smartSearch<T extends Record<string, any>>(
 
     // Pasada D: Capa fonética difusa si todavía hay pocos resultados
     if (phQuery.length >= 4 && scores.size < 10) {
-      const phFuzzy = index.miniPhonetic.search(phQuery, {
+      const phFuzzy = miniPhonetic.search(normQuery, {
         boost: { __phPrimary: 5, __phOther: 1.5 },
         prefix: true,
         fuzzy: 0.28,
@@ -508,14 +664,19 @@ export function smartSearch<T extends Record<string, any>>(
       });
       for (const hit of phFuzzy.slice(0, 30)) {
         const idx = Number(hit.id);
-        const bonus = wordClosenessBonus(queryTokens, index.wordsPrimaryByIndex[idx]);
+        const bonus = wordClosenessBonus(
+          queryTokens,
+          phoneticQueryTokens,
+          index.wordsPrimaryByIndex[idx],
+          phoneticWordsByIndex[idx]
+        );
         bump(idx, 3000 + bonus + Math.min(600, hit.score * 20));
       }
     }
 
     // Pasada E: Multi-palabra con respaldo OR si AND devolvió pocos resultados
     if (queryTokens.length > 1 && scores.size < 8) {
-      const orHits = index.mini.search(normQuery, {
+      const orHits = mini.search(normQuery, {
         boost,
         prefix: true,
         fuzzy: fuzzyRule,
@@ -523,14 +684,19 @@ export function smartSearch<T extends Record<string, any>>(
       });
       for (const hit of orHits.slice(0, 30)) {
         const idx = Number(hit.id);
-        const bonus = wordClosenessBonus(queryTokens, index.wordsPrimaryByIndex[idx]);
+        const bonus = wordClosenessBonus(
+          queryTokens,
+          phoneticQueryTokens,
+          index.wordsPrimaryByIndex[idx],
+          phoneticWordsByIndex[idx]
+        );
         bump(idx, 1500 + bonus * 0.5 + Math.min(700, hit.score * 20));
       }
     }
 
     // Pasada F: Respaldo ultra-tolerante si todavía no hubo ningún resultado (typos severos de 4+ letras)
     if (scores.size === 0 && normQuery.length >= 4) {
-      const looseHits = index.mini.search(normQuery, {
+      const looseHits = mini.search(normQuery, {
         boost,
         prefix: true,
         fuzzy: 0.45,
@@ -546,10 +712,5 @@ export function smartSearch<T extends Record<string, any>>(
   }
 
   // Ordenar estrictamente por relevancia descendente (y A-Z solo como desempate dentro del mismo puntaje)
-  return [...scores.entries()]
-    .sort((a, b) => {
-      if (b[1] !== a[1]) return b[1] - a[1];
-      return index.normPrimaryByIndex[a[0]].localeCompare(index.normPrimaryByIndex[b[0]], 'es', { numeric: true });
-    })
-    .map(([idx]) => items[idx]);
+  return sortAndCollect(scores, index.normPrimaryByIndex, items);
 }

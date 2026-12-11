@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Search,
@@ -87,6 +87,8 @@ const NewReceiving = ({
   const [generatePdf, setGeneratePdf] = useState(true);
 
   const [productSearch, setProductSearch] = useState('');
+  const deferredProductSearch = useDeferredValue(productSearch);
+  const deferredSupplierSearch = useDeferredValue(supplierSearch);
   const [showProductDropdown, setShowProductDropdown] = useState(false);
   const productSearchRef = useRef<HTMLInputElement>(null);
   const supplierSearchRef = useRef<HTMLInputElement>(null);
@@ -145,14 +147,14 @@ const NewReceiving = ({
   }, [location.state]);
 
   const filteredSuppliers = useMemo(
-    () => filterSuppliers(suppliers, supplierSearch).slice(0, 8),
-    [suppliers, supplierSearch]
+    () => filterSuppliers(suppliers, deferredSupplierSearch).slice(0, 8),
+    [suppliers, deferredSupplierSearch]
   );
 
   const filteredProducts = useMemo(() => {
-    if (!productSearch.trim()) return [];
-    return smartSearch(inventory, productSearch, ['name', 'code', 'referenceCode', 'category']).slice(0, 12);
-  }, [inventory, productSearch]);
+    if (!deferredProductSearch.trim()) return [];
+    return smartSearch(inventory, deferredProductSearch, ['name', 'code', 'referenceCode', 'category']).slice(0, 12);
+  }, [inventory, deferredProductSearch]);
 
   const handleSelectSupplier = (supplier: any) => {
     setSelectedSupplier(supplier);

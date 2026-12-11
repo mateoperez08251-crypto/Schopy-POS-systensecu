@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { useDeferredValue, useState, useMemo, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -32,6 +32,7 @@ interface RestockModalProps {
 type FilterMode = 'low' | 'out' | 'all';
 
 const norm = (v: unknown) => normalizeString(String(v ?? ''));
+const ES_COLLATOR = new Intl.Collator('es', { sensitivity: 'base', numeric: true });
 
 const RestockModal: React.FC<RestockModalProps> = ({
   isOpen,
@@ -47,6 +48,7 @@ const RestockModal: React.FC<RestockModalProps> = ({
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [filterMode, setFilterMode] = useState<FilterMode>('low');
   const [quantities, setQuantities] = useState<Record<string, number>>({});
   const [excludedIds, setExcludedIds] = useState<Record<string, boolean>>({});
@@ -130,6 +132,7 @@ const RestockModal: React.FC<RestockModalProps> = ({
 
   // Agrupar productos por proveedor (enlazando ficha completa con RNC, contacto, teléfono)
   const supplierGroups = useMemo(() => {
+    if (!isOpen) return [];
     const groupsMap = new Map<string, { supplier: any; items: any[]; lowCount: number; outCount: number }>();
 
     // Registrar mapa de proveedores por nombre normalizado
@@ -174,12 +177,10 @@ const RestockModal: React.FC<RestockModalProps> = ({
       if (isLow) group.lowCount += 1;
     });
 
-    const query = norm(searchTerm.trim());
+    const query = norm(deferredSearchTerm.trim());
     let list = [...groupsMap.values()].map((g) => ({
       ...g,
-      items: [...g.items].sort((a, b) =>
-        String(a.name || '').localeCompare(String(b.name || ''), 'es', { sensitivity: 'base', numeric: true })
-      ),
+      items: [...g.items].sort((a, b) => ES_COLLATOR.compare(String(a.name || ''), String(b.name || ''))),
     }));
 
     if (query) {
@@ -204,13 +205,8 @@ const RestockModal: React.FC<RestockModalProps> = ({
         .filter(Boolean) as typeof list;
     }
 
-    return list.sort((a, b) =>
-      String(a.supplier.name || '').localeCompare(String(b.supplier.name || ''), 'es', {
-        sensitivity: 'base',
-        numeric: true,
-      })
-    );
-  }, [inventory, suppliers, filterMode, searchTerm]);
+    return list.sort((a, b) => ES_COLLATOR.compare(String(a.supplier.name || ''), String(b.supplier.name || '')));
+  }, [isOpen, inventory, suppliers, filterMode, deferredSearchTerm]);
 
   // Resumen global de los proveedores visibles
   const globalTotals = useMemo(() => {

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   CreditCard,
@@ -83,6 +83,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
 
   // Filtros superiores
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [statusFilter, setStatusFilter] = useState<DebtAgeFilter>('pending');
   const [exactDate, setExactDate] = useState('');
   const [dateMode, setDateMode] = useState<DateFieldMode>('any');
@@ -104,9 +105,11 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
   const [isUpdatingDate, setIsUpdatingDate] = useState(false);
   const [lastReceipt, setLastReceipt] = useState<CreditReceiptData | null>(null);
 
+  const searchTermRef = useRef(searchTerm);
+  searchTermRef.current = searchTerm;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && searchTerm.trim()) {
+      if (e.key === 'Escape' && searchTermRef.current.trim()) {
         e.preventDefault();
         setSearchTerm('');
         searchRef.current?.focus();
@@ -114,7 +117,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [searchTerm]);
+  }, []);
 
   // Agrupar todas las cuentas de crédito mediante el libro mayor canónico
   const allAccounts = useMemo<DebtorAccount[]>(
@@ -149,10 +152,10 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
     () =>
       filterAndSortDebtorAccounts(
         allAccounts,
-        { searchTerm, statusFilter, exactDate, dateMode, dateFrom, dateTo, minDays, sortBy },
+        { searchTerm: deferredSearchTerm, statusFilter, exactDate, dateMode, dateFrom, dateTo, minDays, sortBy },
         todayIso
       ),
-    [allAccounts, searchTerm, statusFilter, exactDate, dateMode, dateFrom, dateTo, minDays, sortBy, todayIso]
+    [allAccounts, deferredSearchTerm, statusFilter, exactDate, dateMode, dateFrom, dateTo, minDays, sortBy, todayIso]
   );
 
   const activeAccount = useMemo(

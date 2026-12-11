@@ -86,7 +86,7 @@ function parseExpiration(raw: any): { date: Date; key: string } | null {
   return null;
 }
 
-const TopNav = ({ title = '' }: { title?: string }) => {
+const TopNav = ({ title = '', inventory }: { title?: string; inventory?: any[] }) => {
   const [isDarkMode, setIsDarkMode] = useState(() => document.body.classList.contains('dark-mode'));
   const [showNotifications, setShowNotifications] = useState(false);
   const [expandedNotifs, setExpandedNotifs] = useState(false);
@@ -99,7 +99,8 @@ const TopNav = ({ title = '' }: { title?: string }) => {
   const [newReturnNote, setNewReturnNote] = useState('');
   const [returnSupplier, setReturnSupplier] = useState('');
   const [showPopupNotification, setShowPopupNotification] = useState(false);
-  const [inventoryItems, setInventoryItems] = useState<any[]>([]);
+  const [localInventoryItems, setLocalInventoryItems] = useState<any[]>([]);
+  const inventoryItems = inventory ?? localInventoryItems;
   const [adminMessages, setAdminMessages] = useState<AdminInboxMessage[]>([]);
   const [aiCommandInput, setAiCommandInput] = useState('');
   const [syncStatus, setSyncStatus] = useState<SyncRuntimeState | null>(null);
@@ -154,18 +155,21 @@ const TopNav = ({ title = '' }: { title?: string }) => {
     };
   }, [effectiveCid]);
 
-  // Suscripción a inventario y devoluciones
+  // Suscripción a devoluciones (y solo a inventario si no vino ya desde App.tsx)
   useEffect(() => {
     if (!companyId) return;
-    const unsubInv = store.inventory.subscribe(companyId, (items) => setInventoryItems(items));
+    const unsubInv =
+      inventory === undefined
+        ? store.inventory.subscribe(companyId, (items) => setLocalInventoryItems(items))
+        : null;
     const unsubRet = store.returns.subscribe(companyId, (items) => {
       setReturnsList(items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
     });
     return () => {
-      unsubInv();
+      unsubInv?.();
       unsubRet();
     };
-  }, [companyId]);
+  }, [companyId, inventory === undefined]);
 
   // Suscripción en tiempo real a mensajes enviados desde el Panel Super Admin (Bandeja de Entrada)
   useEffect(() => {

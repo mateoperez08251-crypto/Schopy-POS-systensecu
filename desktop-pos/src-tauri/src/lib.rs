@@ -512,6 +512,24 @@ fn save_exported_file(
     Ok(target.to_string_lossy().to_string())
 }
 
+/// Escritura rápida de texto UTF-8 (respaldos JSON, CSV) sin convertir a Vec<u8> en JSON por IPC.
+#[tauri::command]
+fn save_exported_text(
+    subfolder: String,
+    filename: String,
+    content: String,
+) -> Result<String, String> {
+    let root = ensure_data_subfolders()?;
+    let target_sub = match subfolder.as_str() {
+        "Respaldos" | "Reportes_Excel" | "Reportes_PDF" | "Datos" => subfolder,
+        _ => "Respaldos".to_string(),
+    };
+    let safe_file = sanitize_filename(&filename);
+    let target = root.join(&target_sub).join(&safe_file);
+    atomic_write_bytes(&target, content.as_bytes())?;
+    Ok(target.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 fn open_data_folder(subfolder: Option<String>) -> Result<String, String> {
     let root = ensure_data_subfolders()?;
@@ -1035,6 +1053,7 @@ pub fn run() {
             write_collection_file,
             read_collection_file,
             save_exported_file,
+            save_exported_text,
             open_data_folder,
             reveal_file_in_explorer,
             start_lan_server,

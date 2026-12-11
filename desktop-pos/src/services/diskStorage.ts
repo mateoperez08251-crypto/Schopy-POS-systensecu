@@ -60,14 +60,28 @@ export async function saveExportedFileToDisk(
   content: ArrayBuffer | Uint8Array | string,
   mimeType = 'application/octet-stream'
 ): Promise<{ savedPath: string | null; viaDisk: boolean }> {
-  const bytes: Uint8Array =
-    typeof content === 'string'
-      ? new TextEncoder().encode(content)
-      : content instanceof Uint8Array
-      ? content
-      : new Uint8Array(content);
-
   if (isTauriRuntime()) {
+    // Ruta rápida UTF-8: evita expandir millones de bytes en un arreglo JSON por IPC.
+    if (typeof content === 'string') {
+      try {
+        const savedPath = await invoke<string>('save_exported_text', {
+          subfolder,
+          filename,
+          content,
+        });
+        return { savedPath, viaDisk: true };
+      } catch (textErr) {
+        console.warn('save_exported_text no disponible, intentando ruta binaria:', textErr);
+      }
+    }
+
+    const bytes: Uint8Array =
+      typeof content === 'string'
+        ? new TextEncoder().encode(content)
+        : content instanceof Uint8Array
+        ? content
+        : new Uint8Array(content);
+
     try {
       const savedPath = await invoke<string>('save_exported_file', {
         subfolder,
@@ -80,6 +94,12 @@ export async function saveExportedFileToDisk(
     }
   }
 
+  const bytes: Uint8Array =
+    typeof content === 'string'
+      ? new TextEncoder().encode(content)
+      : content instanceof Uint8Array
+      ? content
+      : new Uint8Array(content);
   const blobPart = new Uint8Array(bytes.byteLength);
   blobPart.set(bytes);
   const blob = new Blob([blobPart], { type: mimeType });

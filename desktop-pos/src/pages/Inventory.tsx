@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useDeferredValue, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Search,
@@ -79,7 +79,23 @@ const EXPIRATION_OPTIONS = [
   { value: 'expired', label: 'Vencidos' },
 ];
 
-const ROWS_PER_PAGE = 100;
+const ROWS_PER_PAGE = 80;
+const EMPTY_CODES: string[] = [];
+const INVENTORY_SEARCH_KEYS = [
+  'name',
+  'code',
+  'referenceCode',
+  'supplier',
+  'category',
+  'vehicleCompatibility',
+  'imeiSerial',
+  'activeIngredient',
+  'batchNumber',
+  'size',
+  'color',
+  'brand',
+];
+const ES_COLLATOR = new Intl.Collator('es', { sensitivity: 'base', numeric: true });
 
 type InventorySortKey =
   | 'name-asc'
@@ -106,7 +122,7 @@ const getItemTimestamp = (p: any): number => {
 };
 
 const compareNameAsc = (a: any, b: any) =>
-  String(a?.name || '').localeCompare(String(b?.name || ''), 'es', { sensitivity: 'base', numeric: true });
+  ES_COLLATOR.compare(String(a?.name || ''), String(b?.name || ''));
 
 const Inventory = ({
   inventory,
@@ -127,6 +143,8 @@ const Inventory = ({
 
   const [searchTerm, setSearchTerm] = useState('');
   const [supplierTerm, setSupplierTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
+  const deferredSupplierTerm = useDeferredValue(supplierTerm);
   const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'out' | 'ok'>('all');
   const [expirationFilter, setExpirationFilter] = useState<'all' | 'soon' | 'expired'>('all');
   const [sortBy, setSortBy] = useState<InventorySortKey>('name-asc');
@@ -166,8 +184,8 @@ const Inventory = ({
   };
 
   React.useEffect(() => {
-    setVisibleRows(ROWS_PER_PAGE);
-  }, [searchTerm, supplierTerm, stockFilter, expirationFilter, sortBy]);
+    setVisibleRows((prev) => (prev === ROWS_PER_PAGE ? prev : ROWS_PER_PAGE));
+  }, [deferredSearchTerm, deferredSupplierTerm, stockFilter, expirationFilter, sortBy]);
 
   React.useEffect(() => {
     const draft = (location.state as { newProductDraft?: any } | null)?.newProductDraft;
@@ -191,79 +209,82 @@ const Inventory = ({
     navigate(location.pathname, { replace: true, state: null });
   }, [location.state]);
 
-  React.useEffect(() => {
-    const detector = createScanDetector();
-    const handleKeyDown = async (e: KeyboardEvent) => {
-      if (isModalOpen || isImportModalOpen || isDeleteModalOpen) return;
-      if (e.key === 'Escape' && (searchTerm.trim() !== '' || supplierTerm.trim() !== '')) {
-        e.preventDefault();
-        setSearchTerm('');
-        setSupplierTerm('');
-        return;
-      }
-      const target = e.target as HTMLElement;
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return;
-      if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
-
-      const { code: scannedRaw } = detector.push(e.key, e.timeStamp);
-      if (!scannedRaw) return;
+  const scanDetectorRef = useRef<ReturnType<typeof createScanDetector> | null>(null);
+  const invKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  invKeyDownRef.current = async (e: KeyboardEvent) => {
+    if (isModalOpen || isImportModalOpen || isDeleteModalOpen) return;
+    if (e.key === 'Escape' && (searchTerm.trim() !== '' || supplierTerm.trim() !== '')) {
       e.preventDefault();
-      const kind = classifyScannedPayload(scannedRaw);
+      setSearchTerm('');
+      setSupplierTerm('');
+      return;
+    }
+    const target = e.target as HTMLElement;
+    if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return;
+    if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
 
-      if (kind === 'qr-text') {
-        const qrName = extractProductNameFromQr(scannedRaw);
-        const byName = inventory.find((p) => String(p.name ?? '').trim().toLowerCase() === qrName.toLowerCase());
-        if (byName) {
-          showToast?.(`Producto encontrado por QR: ${byName.name}`, 'info');
-          handleOpenModal(byName);
+    if (!scanDetectorRef.current) scanDetectorRef.current = createScanDetector();
+    const { code: scannedRaw } = scanDetectorRef.current.push(e.key, e.timeStamp);
+    if (!scannedRaw) return;
+    e.preventDefault();
+    const kind = classifyScannedPayload(scannedRaw);
+
+    if (kind === 'qr-text') {
+      const qrName = extractProductNameFromQr(scannedRaw);
+      const byName = inventory.find((p) => String(p.name ?? '').trim().toLowerCase() === qrName.toLowerCase());
+      if (byName) {
+        showToast?.(`Producto encontrado por QR: ${byName.name}`, 'info');
+        handleOpenModal(byName);
+      } else {
+        setEditingProduct({ code: '', name: qrName, price: '', costPrice: '', stock: '', minStock: 5, category: config.defaultCategories[0] });
+        setIsModalOpen(true);
+        showToast?.('QR detectado: se colocó en el Nombre del producto.', 'info');
+      }
+      return;
+    }
+
+    const existing = inventory.find((p) => String(p.code ?? '').trim().toLowerCase() === scannedRaw.toLowerCase());
+    if (existing) {
+      showToast?.(`El producto ${existing.name} ya existe.`, 'info');
+      handleOpenModal(existing);
+      return;
+    }
+
+    const isNumericBarcode = /^\d{8,14}$/.test(scannedRaw);
+    setEditingProduct({
+      code: scannedRaw,
+      name: isNumericBarcode ? 'Buscando producto...' : '',
+      price: '',
+      costPrice: '',
+      stock: '',
+      minStock: 5,
+      category: config.defaultCategories[0],
+    });
+    setIsModalOpen(true);
+
+    if (isNumericBarcode) {
+      try {
+        const res = await fetch(`https://world.openfoodfacts.org/api/v2/product/${scannedRaw}.json`);
+        const data = await res.json();
+        if (data.status === 1 && data.product) {
+          setEditingProduct((prev: any) => ({
+            ...prev,
+            name: data.product.product_name || data.product.generic_name || '',
+          }));
         } else {
-          setEditingProduct({ code: '', name: qrName, price: '', costPrice: '', stock: '', minStock: 5, category: config.defaultCategories[0] });
-          setIsModalOpen(true);
-          showToast?.('QR detectado: se colocó en el Nombre del producto.', 'info');
-        }
-        return;
-      }
-
-      const existing = inventory.find((p) => String(p.code ?? '').trim().toLowerCase() === scannedRaw.toLowerCase());
-      if (existing) {
-        showToast?.(`El producto ${existing.name} ya existe.`, 'info');
-        handleOpenModal(existing);
-        return;
-      }
-
-      const isNumericBarcode = /^\d{8,14}$/.test(scannedRaw);
-      setEditingProduct({
-        code: scannedRaw,
-        name: isNumericBarcode ? 'Buscando producto...' : '',
-        price: '',
-        costPrice: '',
-        stock: '',
-        minStock: 5,
-        category: config.defaultCategories[0],
-      });
-      setIsModalOpen(true);
-
-      if (isNumericBarcode) {
-        try {
-          const res = await fetch(`https://world.openfoodfacts.org/api/v2/product/${scannedRaw}.json`);
-          const data = await res.json();
-          if (data.status === 1 && data.product) {
-            setEditingProduct((prev: any) => ({
-              ...prev,
-              name: data.product.product_name || data.product.generic_name || '',
-            }));
-          } else {
-            setEditingProduct((prev: any) => ({ ...prev, name: '' }));
-          }
-        } catch {
           setEditingProduct((prev: any) => ({ ...prev, name: '' }));
         }
+      } catch {
+        setEditingProduct((prev: any) => ({ ...prev, name: '' }));
       }
-    };
+    }
+  };
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [inventory, showToast, isModalOpen, isImportModalOpen, isDeleteModalOpen, searchTerm, supplierTerm, config.defaultCategories]);
+  React.useEffect(() => {
+    const listener = (e: KeyboardEvent) => invKeyDownRef.current(e);
+    window.addEventListener('keydown', listener);
+    return () => window.removeEventListener('keydown', listener);
+  }, []);
 
   const handleOpenModal = (product: any | null = null) => {
     setEditingProduct(product);
@@ -450,11 +471,14 @@ const Inventory = ({
     return { totalUnits, totalCostValue, totalRetailValue, lowCount };
   }, [inventory]);
 
-  const filteredInventory = useMemo(() => {
-    let result = [...inventory];
+  // Pre-filtrado estable independiente del texto de búsqueda para mantener hit 100% del caché de smartSearch
+  const baseFilteredInventory = useMemo(() => {
+    const supQuery = deferredSupplierTerm.trim().toLowerCase();
+    const needsFilter = Boolean(supQuery || stockFilter !== 'all' || expirationFilter !== 'all');
+    if (!needsFilter) return inventory;
 
-    if (supplierTerm.trim()) {
-      const supQuery = supplierTerm.trim().toLowerCase();
+    let result = inventory;
+    if (supQuery) {
       result = result.filter((p) => String(p.supplier || '').toLowerCase().includes(supQuery));
     }
 
@@ -491,27 +515,18 @@ const Inventory = ({
         });
       }
     }
+    return result;
+  }, [inventory, deferredSupplierTerm, stockFilter, expirationFilter]);
 
-    const hasSearch = searchTerm.trim().length > 0;
-    if (hasSearch) {
-      result = smartSearch(result, searchTerm, [
-        'name',
-        'code',
-        'referenceCode',
-        'supplier',
-        'category',
-        'vehicleCompatibility',
-        'imeiSerial',
-        'activeIngredient',
-        'batchNumber',
-        'size',
-        'color',
-        'brand',
-      ]);
-      // El orden alfabético A-Z es para navegar el catálogo; al buscar se respeta la relevancia inteligente
-      if (sortBy === 'name-asc') {
-        return result;
-      }
+  const filteredInventory = useMemo(() => {
+    const hasSearch = deferredSearchTerm.trim().length > 0;
+    const result = hasSearch
+      ? smartSearch(baseFilteredInventory, deferredSearchTerm, INVENTORY_SEARCH_KEYS)
+      : baseFilteredInventory;
+
+    // El orden alfabético A-Z es para navegar el catálogo; al buscar se respeta la relevancia inteligente
+    if (hasSearch && sortBy === 'name-asc') {
+      return result;
     }
 
     return [...result].sort((a, b) => {
@@ -524,14 +539,20 @@ const Inventory = ({
         case 'stock-desc': return Math.max(0, Number(b.stock) || 0) - Math.max(0, Number(a.stock) || 0) || compareNameAsc(a, b);
         case 'price-asc': return (Number(a.price) || 0) - (Number(b.price) || 0) || compareNameAsc(a, b);
         case 'price-desc': return (Number(b.price) || 0) - (Number(a.price) || 0) || compareNameAsc(a, b);
-        case 'code-asc': return String(a.code || '').localeCompare(String(b.code || ''), 'es', { sensitivity: 'base', numeric: true }) || compareNameAsc(a, b);
-        case 'code-desc': return String(b.code || '').localeCompare(String(a.code || ''), 'es', { sensitivity: 'base', numeric: true }) || compareNameAsc(a, b);
-        case 'supplier-asc': return String(a.supplier || 'zzz').localeCompare(String(b.supplier || 'zzz'), 'es', { sensitivity: 'base', numeric: true }) || compareNameAsc(a, b);
-        case 'supplier-desc': return String(b.supplier || '').localeCompare(String(a.supplier || ''), 'es', { sensitivity: 'base', numeric: true }) || compareNameAsc(a, b);
+        case 'code-asc': return ES_COLLATOR.compare(String(a.code || ''), String(b.code || '')) || compareNameAsc(a, b);
+        case 'code-desc': return ES_COLLATOR.compare(String(b.code || ''), String(a.code || '')) || compareNameAsc(a, b);
+        case 'supplier-asc': return ES_COLLATOR.compare(String(a.supplier || 'zzz'), String(b.supplier || 'zzz')) || compareNameAsc(a, b);
+        case 'supplier-desc': return ES_COLLATOR.compare(String(b.supplier || ''), String(a.supplier || '')) || compareNameAsc(a, b);
         default: return compareNameAsc(a, b);
       }
     });
-  }, [inventory, searchTerm, supplierTerm, stockFilter, expirationFilter, sortBy]);
+  }, [baseFilteredInventory, deferredSearchTerm, sortBy]);
+
+  const existingCodes = useMemo(
+    () => (isModalOpen ? inventory.map((p) => p.code || '') : EMPTY_CODES),
+    [isModalOpen, inventory]
+  );
+  const todayKey = useMemo(() => new Date().toISOString().split('T')[0], []);
 
   const hasFilters = Boolean(searchTerm.trim() || supplierTerm.trim() || stockFilter !== 'all' || expirationFilter !== 'all' || sortBy !== 'name-asc');
 
@@ -753,7 +774,6 @@ const Inventory = ({
                 const safeStock = Math.max(0, Number(product.stock) || 0);
                 const minStock = getMinStock(product);
                 const isLowStock = safeStock <= 0 || (minStock > 0 && safeStock < minStock);
-                const todayKey = new Date().toISOString().split('T')[0];
                 const expDateStr = String(product.expirationDate || '').trim().slice(0, 10);
                 const isExpired = Boolean(expDateStr && expDateStr <= todayKey);
                 const metaTags = [
@@ -859,7 +879,7 @@ const Inventory = ({
         onSave={handleSaveProduct}
         initialData={editingProduct}
         suppliers={suppliers}
-        existingCodes={inventory.map((p) => p.code || '')}
+        existingCodes={existingCodes}
         onOpenBarcodeModal={openBarcodeGenerator}
       />
 

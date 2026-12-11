@@ -137,11 +137,64 @@ export function createRepository(deps: RepositoryDeps): PosRepository {
 
   let writeChain: Promise<unknown> = Promise.resolve();
   const migrationInFlight = new Map<string, Promise<void>>();
+  const migrationDoneKeys = new Set<string>();
   let ncfMigrationPromise: Promise<void> | null = null;
+
+  // Caché incremental en memoria para nodos locales (SQLite/Dexie/Memory): evita re-leer miles de filas por IPC tras cada escritura.
+  let cachedTransportRef: StorageTransport | null = null;
+  const collectionCache = new Map<CollectionName, Map<string, any>>();
 
   type CollectionListener = (items: any[]) => void;
   const collectionListeners = new Map<CollectionName, Set<CollectionListener>>();
   const reloadListeners = new Set<(collection?: string) => void>();
+
+  function canUseLocalCache(transport: StorageTransport): boolean {
+    if (isSecondaryNode() || transport.kind === 'lan-http') return false;
+    if (cachedTransportRef !== transport) {
+      collectionCache.clear();
+      cachedTransportRef = transport;
+    }
+    return true;
+  }
+
+  function hydrateCache(col: CollectionName, transport: StorageTransport, items: any[]): void {
+    if (!canUseLocalCache(transport)) return;
+    const map = new Map<string, any>();
+    for (const item of items) {
+      const id = getRecordId(col, item);
+      if (id) map.set(id, item);
+    }
+    collectionCache.set(col, map);
+  }
+
+  function applyEffectsToCache(
+    transport: StorageTransport,
+    applied: readonly BatchAppliedEffect[]
+  ): void {
+    if (!canUseLocalCache(transport)) return;
+    for (const eff of applied) {
+      const map = collectionCache.get(eff.collection);
+      if (!map) continue;
+      if (eff.kind === 'upsert') {
+        map.set(eff.id, eff.record);
+      } else if (eff.kind === 'delete') {
+        map.delete(eff.id);
+      } else if (eff.kind === 'adjust_stock') {
+        if (!eff.existed) continue;
+        const prev = map.get(eff.id);
+        if (prev) {
+          map.set(eff.id, { ...prev, stock: clampStock(eff.stock) });
+        } else {
+          collectionCache.delete('inventory');
+        }
+      }
+    }
+  }
+
+  function hasListeners(col: CollectionName): boolean {
+    const set = collectionListeners.get(col);
+    return Boolean(set && set.size > 0);
+  }
 
   function enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
     const next = writeChain.catch(() => undefined).then(task);
@@ -163,6 +216,11 @@ export function createRepository(deps: RepositoryDeps): PosRepository {
   }
 
   function notifyReload(collection?: CollectionName | string): void {
+    if (collection) {
+      collectionCache.delete(collection as CollectionName);
+    } else {
+      collectionCache.clear();
+    }
     reloadListeners.forEach((fn) => {
       try {
         fn(collection);
@@ -172,9 +230,27 @@ export function createRepository(deps: RepositoryDeps): PosRepository {
     });
   }
 
+  async function readCollectionRaw<T = Record<string, any>>(
+    col: CollectionName,
+    forceFresh = false
+  ): Promise<T[]> {
+    const transport = deps.getTransport();
+    if (!forceFresh && canUseLocalCache(transport)) {
+      const cached = collectionCache.get(col);
+      if (cached) {
+        return Array.from(cached.values()) as T[];
+      }
+    }
+    const raw = await transport.list<T>(col);
+    const list = Array.isArray(raw) ? raw : [];
+    hydrateCache(col, transport, list);
+    return list;
+  }
+
   async function ensureOneTimeMigration(col: CollectionName, companyId?: string): Promise<void> {
     if (isSecondaryNode()) return;
     const key = `${col}::${companyId || 'local'}`;
+    if (migrationDoneKeys.has(key)) return;
     const existing = migrationInFlight.get(key);
     if (existing) return existing;
 
@@ -192,25 +268,35 @@ export function createRepository(deps: RepositoryDeps): PosRepository {
             .map((item) => validateRecordForCollection(col, item));
           if (cleaned.length > 0) {
             await transport.mergeRecords(col, cleaned);
+            collectionCache.delete(col);
           }
         }
         await transport.setMeta(lsFlag, '1');
       }
 
       // 2. Recuperación única no destructiva desde Firestore (INSERT OR IGNORE)
-      if (!companyId || companyId === 'local' || !deps.cloud) return;
+      if (!companyId || companyId === 'local' || !deps.cloud) {
+        migrationDoneKeys.add(key);
+        return;
+      }
       const cloudFlag = `migrated_cloud_v1_${col}_${companyId}`;
       const cloudDone = await transport.getMeta(cloudFlag);
-      if (cloudDone === '1') return;
+      if (cloudDone === '1') {
+        migrationDoneKeys.add(key);
+        return;
+      }
 
       try {
         const seed = await deps.cloud.fetchInitialCloudSeed(col, companyId);
         if (!seed) return;
         if (seed.items.length > 0) {
           await transport.mergeRecords(col, seed.items);
+          collectionCache.delete(col);
           await transport.setMeta(cloudFlag, '1');
+          migrationDoneKeys.add(key);
         } else if (seed.authoritativeEmpty) {
           await transport.setMeta(cloudFlag, '1');
+          migrationDoneKeys.add(key);
         }
       } catch (err) {
         console.warn(`Migración inicial de '${col}' desde nube pospuesta:`, err);
@@ -331,10 +417,20 @@ export function createRepository(deps: RepositoryDeps): PosRepository {
         );
       }
 
-      // Refrescar únicamente las colecciones tocadas directo desde el transporte autoritativo
+      // Parchear caché incrementalmente en RAM (< 0.1 ms) y solo re-leer por IPC si no hay caché o si es nodo secundario
+      applyEffectsToCache(transport, result.applied);
+
       for (const col of result.affectedCollections) {
+        if (!hasListeners(col)) continue;
         try {
-          const fresh = await transport.list(col);
+          if (canUseLocalCache(transport)) {
+            const cached = collectionCache.get(col);
+            if (cached) {
+              emitCollection(col, Array.from(cached.values()));
+              continue;
+            }
+          }
+          const fresh = await readCollectionRaw(col, true);
           emitCollection(col, fresh);
         } catch {
           /* noop */
@@ -346,7 +442,10 @@ export function createRepository(deps: RepositoryDeps): PosRepository {
         if (deps.cloud?.isEnabled()) {
           deps.cloud.mirrorBatch(result.applied);
         }
-        deps.onLocalWrite?.();
+        // Solo programar respaldo completo de disco cuando cambian datos de negocio (no por eventos de auditoría puros)
+        if (result.affectedCollections.some((c) => c !== 'audit_logs')) {
+          deps.onLocalWrite?.();
+        }
       }
 
       return result;
@@ -360,8 +459,7 @@ export function createRepository(deps: RepositoryDeps): PosRepository {
       if (companyId) {
         await ensureOneTimeMigration(col, companyId);
       }
-      const raw = await deps.getTransport().list<T>(col);
-      const list = Array.isArray(raw) ? raw : [];
+      const list = await readCollectionRaw<T>(col, false);
       const filtered = companyId ? (filterByCompany(list as any[], companyId) as T[]) : list;
       return normalizeCollectionView(col, filtered as any[]) as T[];
     },
@@ -373,18 +471,16 @@ export function createRepository(deps: RepositoryDeps): PosRepository {
     ): () => void {
       let unsubscribed = false;
 
-      const refresh = async () => {
+      const refresh = async (forceFresh = false) => {
         await ensureOneTimeMigration(col, companyId);
         if (unsubscribed) return;
-        const raw = await deps.getTransport().list<T>(col);
+        const raw = await readCollectionRaw<T>(col, forceFresh);
         if (unsubscribed) return;
-        const list = Array.isArray(raw)
-          ? normalizeCollectionView(col, filterByCompany(raw, companyId))
-          : [];
+        const list = normalizeCollectionView(col, filterByCompany(raw, companyId));
         callback(list as T[]);
       };
 
-      void refresh();
+      void refresh(false);
 
       let set = collectionListeners.get(col);
       if (!set) {
@@ -401,7 +497,7 @@ export function createRepository(deps: RepositoryDeps): PosRepository {
 
       const onReload = (changedCol?: string) => {
         if (!unsubscribed && (!changedCol || changedCol === col)) {
-          void refresh();
+          void refresh(true);
         }
       };
       reloadListeners.add(onReload);
@@ -478,7 +574,8 @@ export function createRepository(deps: RepositoryDeps): PosRepository {
           .filter((item) => Boolean(getRecordId(col, item)))
           .map((item) => validateRecordForCollection(col, item));
         const res = await deps.getTransport().replaceCollection(col, cleaned);
-        const fresh = await deps.getTransport().list(col);
+        collectionCache.delete(col);
+        const fresh = await readCollectionRaw(col, true);
         emitCollection(col, fresh);
         return res;
       });
@@ -491,7 +588,8 @@ export function createRepository(deps: RepositoryDeps): PosRepository {
           .map((item) => validateRecordForCollection(col, item));
         const res = await deps.getTransport().mergeRecords(col, cleaned);
         if (res.inserted > 0) {
-          const fresh = await deps.getTransport().list(col);
+          collectionCache.delete(col);
+          const fresh = await readCollectionRaw(col, true);
           emitCollection(col, fresh);
         }
         return res;

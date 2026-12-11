@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useDeferredValue, useState, useEffect, useMemo } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -105,6 +105,7 @@ const BarcodeGenerator: React.FC<BarcodeGeneratorProps> = ({ inventory, showToas
 
   // Estados del formulario de creación actual
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [linkedProduct, setLinkedProduct] = useState<any | null>(null);
   const [productName, setProductName] = useState('');
   const [barcodeValue, setBarcodeValue] = useState('');
@@ -174,10 +175,10 @@ const BarcodeGenerator: React.FC<BarcodeGeneratorProps> = ({ inventory, showToas
 
   // Búsqueda rápida de productos existentes del inventario
   const searchResults = useMemo(() => {
-    const q = searchQuery.trim();
+    const q = deferredSearchQuery.trim();
     if (!q) return [];
     return smartSearch(inventory, q, ['name', 'code', 'referenceCode', 'category']).slice(0, 6);
-  }, [inventory, searchQuery]);
+  }, [inventory, deferredSearchQuery]);
 
   // Tecla ESC limpia la búsqueda o desvincula el producto seleccionado para buscar otro
   useEffect(() => {
