@@ -1,5 +1,7 @@
 import ExcelJS from 'exceljs';
+import { getSaleBalanceDue, getSalePaidAmount } from '../domain/credits';
 import { saveExportedFileToDisk } from '../services/diskStorage';
+import { addMoney } from './money';
 
 // ============================================================================
 // Schopy POS — Motor de Exportación Excel Modular (v3.0)
@@ -2169,11 +2171,10 @@ function prepareSalesModel(sales: any[]) {
     const tLabel = s.invoiceType === 'credito' ? 'Crédito Fiscal (B01)' : s.invoiceType === 'consumo' ? 'Consumo (B02)' : 'Ticket Normal';
     byType[tLabel] = round2((byType[tLabel] || 0) + t);
 
-    const isCredit = Boolean(s.isCredit || String(m).toLowerCase() === 'crédito' || String(m).toLowerCase() === 'credito');
-    const paid = isCredit ? round2(Number(s.amountPaid) || 0) : t;
-    const bal = isCredit ? round2(s.balanceDue !== undefined ? Number(s.balanceDue) : Math.max(0, t - paid)) : 0;
-    totalPaidAmount = round2(totalPaidAmount + paid);
-    totalCreditPending = round2(totalCreditPending + bal);
+    const paid = getSalePaidAmount(s);
+    const bal = getSaleBalanceDue(s);
+    totalPaidAmount = addMoney(totalPaidAmount, paid);
+    totalCreditPending = addMoney(totalCreditPending, bal);
   });
 
   const methodEntries = Object.entries(byMethod).sort((a, b) => b[1] - a[1]);
@@ -2236,13 +2237,8 @@ function appendSalesSheet(
         (sale) => {
           const t = round2(Number(sale.total) || 0);
           const isRet = sale.status === 'returned';
-          const isCred = Boolean(
-            sale.isCredit ||
-              String(sale.paymentMethod || '').toLowerCase().includes('crédito') ||
-              String(sale.paymentMethod || '').toLowerCase().includes('credito')
-          );
-          const paid = isRet ? 0 : isCred ? round2(Number(sale.amountPaid) || 0) : t;
-          const bal = isRet ? 0 : isCred ? round2(sale.balanceDue !== undefined ? Number(sale.balanceDue) : Math.max(0, t - paid)) : 0;
+          const paid = getSalePaidAmount(sale);
+          const bal = getSaleBalanceDue(sale);
           return [
             String(sale.id ?? ''),
             sale.date || (typeof sale.createdAt === 'string' ? sale.createdAt.split('T')[0] : ''),
@@ -2441,9 +2437,8 @@ function appendSalesSheet(
         (sale) => {
           const t = round2(Number(sale.total) || 0);
           const isRet = sale.status === 'returned';
-          const isCred = Boolean(sale.isCredit || String(sale.paymentMethod || '').toLowerCase().includes('crédito') || String(sale.paymentMethod || '').toLowerCase().includes('credito'));
-          const paid = isRet ? 0 : isCred ? round2(Number(sale.amountPaid) || 0) : t;
-          const bal = isRet ? 0 : isCred ? round2(sale.balanceDue !== undefined ? Number(sale.balanceDue) : Math.max(0, t - paid)) : 0;
+          const paid = getSalePaidAmount(sale);
+          const bal = getSaleBalanceDue(sale);
           return [
             String(sale.id ?? ''),
             sale.date || (typeof sale.createdAt === 'string' ? sale.createdAt.split('T')[0] : ''),
@@ -2510,9 +2505,8 @@ function appendSalesSheet(
         (sale) => {
           const t = round2(Number(sale.total) || 0);
           const isRet = sale.status === 'returned';
-          const isCred = Boolean(sale.isCredit || String(sale.paymentMethod || '').toLowerCase().includes('crédito') || String(sale.paymentMethod || '').toLowerCase().includes('credito'));
-          const paid = isRet ? 0 : isCred ? round2(Number(sale.amountPaid) || 0) : t;
-          const bal = isRet ? 0 : isCred ? round2(sale.balanceDue !== undefined ? Number(sale.balanceDue) : Math.max(0, t - paid)) : 0;
+          const paid = getSalePaidAmount(sale);
+          const bal = getSaleBalanceDue(sale);
           return [
             String(sale.id ?? ''),
             sale.date || (typeof sale.createdAt === 'string' ? sale.createdAt.split('T')[0] : ''),

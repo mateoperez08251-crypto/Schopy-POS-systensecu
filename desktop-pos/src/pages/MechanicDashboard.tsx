@@ -36,7 +36,8 @@ import {
   normalizeRange,
   toDayKey,
 } from '../utils/dateRanges';
-import { isCreditSale, roundMoney } from '../utils/creditHelpers';
+import { isCreditSale } from '../domain/credits';
+import { roundMoney } from '../utils/money';
 import Toast from '../components/Toast';
 import RadixSelect from '../components/ui/RadixSelect';
 

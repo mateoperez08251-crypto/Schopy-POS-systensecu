@@ -1,4 +1,4 @@
-import { getSaleBalanceDue, getSalePaidAmount, isCreditSale } from './creditHelpers';
+import { getSaleBalanceDue, getSalePaidAmount, isCreditSale } from '../domain/credits';
 
 export interface TicketStoreInfo {
   companyName?: string;

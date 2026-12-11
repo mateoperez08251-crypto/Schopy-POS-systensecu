@@ -35,7 +35,7 @@ import {
   getSaleBalanceDue,
   getSalePaidAmount,
   isCreditSale,
-} from '../utils/creditHelpers';
+} from '../domain/credits';
 import { addMoney, calcLineTotal, divMoney, roundMoney } from '../utils/money';
 import { normalizeString } from '../utils/searchEngine';
 import { toDayKey } from '../utils/dateRanges';
@@ -382,9 +382,9 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
       if (statusFilter === 'cash') {
         if (sale.status === 'returned' || isCreditSale(sale)) return false;
       } else if (statusFilter === 'credit_pending') {
-        if (sale.status === 'returned' || !isCreditSale(sale) || getSaleBalanceDue(sale) <= 0.01) return false;
+        if (sale.status === 'returned' || !isCreditSale(sale) || getSaleBalanceDue(sale) <= 0) return false;
       } else if (statusFilter === 'credit_paid') {
-        if (sale.status === 'returned' || !isCreditSale(sale) || getSaleBalanceDue(sale) > 0.01) return false;
+        if (sale.status === 'returned' || !isCreditSale(sale) || getSaleBalanceDue(sale) > 0) return false;
       } else if (statusFilter === 'returned') {
         if (sale.status !== 'returned') return false;
       }
@@ -658,7 +658,7 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
                   const credit = isCreditSale(sale) && sale.status !== 'returned';
                   const creditBal = credit ? getSaleBalanceDue(sale) : 0;
                   const creditStat = credit ? getCreditStatus(sale) : null;
-                  const debtDays = credit && creditBal > 0.01 && sale.date ? Math.max(0, getDaysBetweenIso(sale.date, todayIso) || 0) : 0;
+                  const debtDays = credit && creditBal > 0 && sale.date ? Math.max(0, getDaysBetweenIso(sale.date, todayIso) || 0) : 0;
 
                   return (
                     <tr

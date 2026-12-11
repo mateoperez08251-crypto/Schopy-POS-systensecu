@@ -44,7 +44,7 @@ import { startAutoBackupSchedule, triggerAutoBackup } from './services/autoBacku
 import { initDataSyncSubsystem } from './services/lanSync';
 import { installGlobalErrorHandlers } from './services/errorReporter';
 import { mergeSuppliersWithInventory } from './utils/suppliers';
-import { getSaleBalanceDue, isCreditSale } from './utils/creditHelpers';
+import { countPendingDebtors } from './domain/credits';
 
 const BarcodeGenerator = React.lazy(() => import('./pages/BarcodeGenerator'));
 const InventoryLookup = React.lazy(() => import('./pages/InventoryLookup'));
@@ -60,16 +60,10 @@ function App() {
   const [isRestockModalOpen, setIsRestockModalOpen] = useState(false);
   const [restockInitialSearch, setRestockInitialSearch] = useState('');
 
-  const pendingCreditDebtorsCount = React.useMemo(() => {
-    const keys = new Set<string>();
-    salesHistory.forEach((s) => {
-      if (s?.status === 'returned' || !isCreditSale(s)) return;
-      if (getSaleBalanceDue(s) <= 0.01) return;
-      const k = String(s.creditCustomerId || s.customerId || s.clientRnc || s.client || s.id).trim().toLowerCase();
-      if (k) keys.add(k);
-    });
-    return keys.size;
-  }, [salesHistory]);
+  const pendingCreditDebtorsCount = React.useMemo(
+    () => countPendingDebtors(salesHistory, customers),
+    [salesHistory, customers]
+  );
 
   const openRestockModal = (initialQuery = '') => {
     setRestockInitialSearch(initialQuery);

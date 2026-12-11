@@ -16,23 +16,33 @@ import {
   PlusCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { store } from '../services/store';
-import { normalizeString } from '../utils/searchEngine';
-import { addMoney, roundMoney, subMoney } from '../utils/money';
 import {
   addDaysToIsoDate,
-  getCreditPayments,
+  applyCreditPlan,
+  buildPaymentHistory,
+  computePortfolioStats,
+  createCreditPlanContext,
+  filterAndSortDebtorAccounts,
   getCreditStatus,
   getDaysBetweenIso,
   getSaleBalanceDue,
-  getSalePaidAmount,
-  isCreditSale,
+  groupDebtorAccounts,
+  planDueDateUpdate,
+  planFifoAccountPayment,
+  planSingleInvoicePayment,
+  type CreditReceiptData,
+  type DateFieldMode,
+  type DebtAgeFilter,
+  type DebtorAccount,
+  type DebtorSortMode,
+  type PaymentChannel,
+  type PaymentScope,
+} from '../domain/credits';
+import {
   printCreditPaymentReceipt,
   printCustomerAccountStatement,
-  saleBelongsToCustomer,
-  type CreditPayment,
-  type PaymentChannel,
-} from '../utils/creditHelpers';
+} from '../utils/creditPrinter';
+import { addMoney, calcLineTotal } from '../utils/money';
 import { toDayKey } from '../utils/dateRanges';
 import RadixSelect from '../components/ui/RadixSelect';
 
@@ -42,36 +52,7 @@ interface CreditAccountsProps {
   showToast?: (message: string, type?: 'success' | 'error' | 'info') => void;
 }
 
-type DebtAgeFilter = 'pending' | 'gt7' | 'gt15' | 'gt30' | 'today' | 'all';
-type DateFieldMode = 'any' | 'sale' | 'payment';
-type SortMode = 'balance_desc' | 'days_desc' | 'name_asc';
-type PaymentScope = 'invoice' | 'all';
 type HistoryFilter = 'all' | 'selected';
-
-interface DebtorAccount {
-  key: string;
-  customer: {
-    id: string;
-    name: string;
-    documentId: string;
-    phone: string;
-    address: string;
-    isRegistered: boolean;
-  };
-  sales: any[];
-  pendingSales: any[];
-  totalBilled: number;
-  totalPaid: number;
-  totalBalance: number;
-  pendingCount: number;
-  oldestPendingDate: string;
-  debtDays: number;
-  lastPaymentDate: string;
-  itemNames: string[];
-  notes: string[];
-}
-
-const norm = (v: unknown) => normalizeString(String(v ?? ''));
 
 const STATUS_OPTIONS = [
   { value: 'pending', label: 'Con saldo pendiente' },
@@ -108,7 +89,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [minDays, setMinDays] = useState('');
-  const [sortBy, setSortBy] = useState<SortMode>('balance_desc');
+  const [sortBy, setSortBy] = useState<DebtorSortMode>('balance_desc');
 
   // Selección maestro-detalle
   const [selectedAccountKey, setSelectedAccountKey] = useState<string | null>(null);
@@ -121,12 +102,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all');
   const [isSaving, setIsSaving] = useState(false);
   const [isUpdatingDate, setIsUpdatingDate] = useState(false);
-  const [lastReceipt, setLastReceipt] = useState<{
-    sale: any;
-    payment: CreditPayment;
-    newBalance: number;
-    label?: string;
-  } | null>(null);
+  const [lastReceipt, setLastReceipt] = useState<CreditReceiptData | null>(null);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -140,118 +116,11 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
     return () => window.removeEventListener('keydown', onKey);
   }, [searchTerm]);
 
-  // Agrupar todas las cuentas de crédito (registrados + ventas a crédito directas de POS)
-  const allAccounts = useMemo<DebtorAccount[]>(() => {
-    const activeCreditSales = (salesHistory || []).filter(
-      (s) => s && s.status !== 'returned' && isCreditSale(s)
-    );
-    const groups = new Map<string, DebtorAccount>();
-
-    const findMatchingRegisteredCustomer = (sale: any) => {
-      for (const c of customers || []) {
-        if (saleBelongsToCustomer(sale, c)) return c;
-      }
-      return null;
-    };
-
-    activeCreditSales.forEach((sale) => {
-      const reg = findMatchingRegisteredCustomer(sale);
-      const cleanDoc = String(reg?.documentId || sale.clientRnc || '')
-        .replace(/[^0-9a-zA-Z]/g, '')
-        .toLowerCase();
-      const cleanName = String(reg?.name || sale.client || 'Cliente sin nombre').trim();
-      const key = reg?.id
-        ? `cid:${reg.id}`
-        : cleanDoc
-        ? `doc:${cleanDoc}`
-        : `name:${norm(cleanName) || sale.id}`;
-
-      let account = groups.get(key);
-      if (!account) {
-        account = {
-          key,
-          customer: {
-            id: reg?.id ? String(reg.id) : '',
-            name: cleanName,
-            documentId: String(reg?.documentId || sale.clientRnc || '').trim(),
-            phone: String(reg?.phone || sale.clientPhone || '').trim(),
-            address: String(reg?.address || sale.address || '').trim(),
-            isRegistered: Boolean(reg?.id),
-          },
-          sales: [],
-          pendingSales: [],
-          totalBilled: 0,
-          totalPaid: 0,
-          totalBalance: 0,
-          pendingCount: 0,
-          oldestPendingDate: '',
-          debtDays: 0,
-          lastPaymentDate: '',
-          itemNames: [],
-          notes: [],
-        };
-        groups.set(key, account);
-      } else {
-        if (!account.customer.documentId && sale.clientRnc) account.customer.documentId = String(sale.clientRnc).trim();
-        if (!account.customer.phone && sale.clientPhone) account.customer.phone = String(sale.clientPhone).trim();
-        if (!account.customer.address && sale.address) account.customer.address = String(sale.address).trim();
-      }
-
-      account.sales.push(sale);
-      const saleTotal = roundMoney(Number(sale.total) || 0);
-      const salePaid = getSalePaidAmount(sale);
-      const saleBal = getSaleBalanceDue(sale);
-
-      account.totalBilled = addMoney(account.totalBilled, saleTotal);
-      account.totalPaid = addMoney(account.totalPaid, salePaid);
-      account.totalBalance = addMoney(account.totalBalance, saleBal);
-
-      if (saleBal > 0.01) {
-        account.pendingSales.push(sale);
-        account.pendingCount += 1;
-        const saleDate = String(sale.date || '').trim().slice(0, 10);
-        if (saleDate && (!account.oldestPendingDate || saleDate < account.oldestPendingDate)) {
-          account.oldestPendingDate = saleDate;
-        }
-      }
-
-      getCreditPayments(sale).forEach((p) => {
-        const pd = String(p.date || '').trim().slice(0, 10);
-        if (pd && (!account.lastPaymentDate || pd > account.lastPaymentDate)) {
-          account.lastPaymentDate = pd;
-        }
-      });
-
-      if (Array.isArray(sale.items)) {
-        sale.items.forEach((it: any) => {
-          const n = String(it?.name || '').trim();
-          if (n && !account.itemNames.includes(n)) account.itemNames.push(n);
-        });
-      }
-      if (sale.note) {
-        const nt = String(sale.note).trim();
-        if (nt && !account.notes.includes(nt)) account.notes.push(nt);
-      }
-    });
-
-    return [...groups.values()].map((acc) => {
-      const elapsed = acc.oldestPendingDate ? getDaysBetweenIso(acc.oldestPendingDate, todayIso) : 0;
-      const sortedSales = [...acc.sales].sort((a, b) => {
-        const balA = getSaleBalanceDue(a);
-        const balB = getSaleBalanceDue(b);
-        if (balA > 0 && balB <= 0) return -1;
-        if (balA <= 0 && balB > 0) return 1;
-        return String(a.date || a.createdAt || '').localeCompare(String(b.date || b.createdAt || ''));
-      });
-      const sortedPending = sortedSales.filter((s) => getSaleBalanceDue(s) > 0.01);
-      return {
-        ...acc,
-        sales: sortedSales,
-        pendingSales: sortedPending,
-        debtDays: acc.totalBalance > 0.01 && elapsed !== null ? Math.max(0, elapsed) : 0,
-      };
-    });
-  }, [salesHistory, customers, todayIso]);
+  // Agrupar todas las cuentas de crédito mediante el libro mayor canónico
+  const allAccounts = useMemo<DebtorAccount[]>(
+    () => groupDebtorAccounts(salesHistory, customers, todayIso),
+    [salesHistory, customers, todayIso]
+  );
 
   const hasActiveFilters = Boolean(
     searchTerm.trim() ||
@@ -276,65 +145,15 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
     searchRef.current?.focus();
   };
 
-  const filteredAccounts = useMemo(() => {
-    const query = norm(searchTerm.trim());
-    const minDaysVal = minDays.trim() === '' ? 0 : parseInt(minDays, 10);
-
-    const matchesDateFilter = (account: DebtorAccount): boolean => {
-      if (!exactDate && !dateFrom && !dateTo) return true;
-      const dates: string[] = [];
-      const targetSales = statusFilter === 'all' ? account.sales : account.pendingSales;
-      targetSales.forEach((s) => {
-        const sDate = String(s.date || '').trim().slice(0, 10);
-        if ((dateMode === 'any' || dateMode === 'sale') && sDate) dates.push(sDate);
-        if (dateMode === 'any' || dateMode === 'payment') {
-          getCreditPayments(s).forEach((p) => {
-            const pd = String(p.date || '').trim().slice(0, 10);
-            if (pd) dates.push(pd);
-          });
-        }
-      });
-      if (dates.length === 0) return false;
-      return dates.some((d) => {
-        if (exactDate && d !== exactDate) return false;
-        if (dateFrom && d < dateFrom) return false;
-        if (dateTo && d > dateTo) return false;
-        return true;
-      });
-    };
-
-    return allAccounts
-      .filter((acc) => {
-        if (statusFilter === 'pending' && acc.totalBalance <= 0.01) return false;
-        if (statusFilter === 'gt7' && (acc.totalBalance <= 0.01 || acc.debtDays < 7)) return false;
-        if (statusFilter === 'gt15' && (acc.totalBalance <= 0.01 || acc.debtDays < 15)) return false;
-        if (statusFilter === 'gt30' && (acc.totalBalance <= 0.01 || acc.debtDays < 30)) return false;
-        if (statusFilter === 'today') {
-          const hasToday = acc.sales.some((s) => String(s.date || '').slice(0, 10) === todayIso);
-          if (!hasToday) return false;
-        }
-        if (Number.isFinite(minDaysVal) && minDaysVal > 0 && acc.debtDays < minDaysVal) return false;
-        if (!matchesDateFilter(acc)) return false;
-        if (query) {
-          const haystack = [
-            acc.customer.name,
-            acc.customer.documentId,
-            acc.customer.phone,
-            acc.customer.address,
-            ...acc.sales.map((s) => String(s.id || '')),
-            ...acc.itemNames,
-            ...acc.notes,
-          ];
-          if (!haystack.some((h) => norm(h).includes(query))) return false;
-        }
-        return true;
-      })
-      .sort((a, b) => {
-        if (sortBy === 'days_desc') return b.debtDays - a.debtDays || b.totalBalance - a.totalBalance;
-        if (sortBy === 'name_asc') return a.customer.name.localeCompare(b.customer.name, 'es', { sensitivity: 'base' });
-        return b.totalBalance - a.totalBalance || b.debtDays - a.debtDays;
-      });
-  }, [allAccounts, searchTerm, statusFilter, exactDate, dateMode, dateFrom, dateTo, minDays, sortBy, todayIso]);
+  const filteredAccounts = useMemo(
+    () =>
+      filterAndSortDebtorAccounts(
+        allAccounts,
+        { searchTerm, statusFilter, exactDate, dateMode, dateFrom, dateTo, minDays, sortBy },
+        todayIso
+      ),
+    [allAccounts, searchTerm, statusFilter, exactDate, dateMode, dateFrom, dateTo, minDays, sortBy, todayIso]
+  );
 
   const activeAccount = useMemo(
     () => filteredAccounts.find((a) => a.key === selectedAccountKey) || filteredAccounts[0] || null,
@@ -381,33 +200,13 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
   }, [paymentScope, selectedSale?.id, selectedSale?.dueDate, activeAccount?.totalBalance]);
 
   // KPIs globales de la cartera
-  const portfolioStats = useMemo(() => {
-    const debtors = allAccounts.filter((a) => a.totalBalance > 0.01);
-    const totalPending = addMoney(...debtors.map((a) => a.totalBalance));
-    const pendingInvoices = debtors.reduce((acc, a) => acc + a.pendingCount, 0);
-    const maxDays = debtors.reduce((acc, a) => Math.max(acc, a.debtDays), 0);
-    return { totalPending, debtorsCount: debtors.length, pendingInvoices, maxDays };
-  }, [allAccounts]);
+  const portfolioStats = useMemo(() => computePortfolioStats(allAccounts), [allAccounts]);
 
-  // Historial cronológico de abonos del deudor activo
-  const accountHistory = useMemo(() => {
-    if (!activeAccount) return [];
-    const entries: Array<{ sale: any; payment: CreditPayment; remainingAfter: number }> = [];
-    activeAccount.sales.forEach((sale) => {
-      const totalSale = roundMoney(Number(sale.total) || 0);
-      let runningPaid = 0;
-      getCreditPayments(sale).forEach((pay) => {
-        runningPaid = addMoney(runningPaid, pay.amount);
-        const remainingAfter = Math.max(0, subMoney(totalSale, runningPaid));
-        entries.push({ sale, payment: pay, remainingAfter });
-      });
-    });
-    return entries.sort((a, b) =>
-      `${b.payment.date} ${b.payment.time} ${b.payment.id}`.localeCompare(
-        `${a.payment.date} ${a.payment.time} ${a.payment.id}`
-      )
-    );
-  }, [activeAccount]);
+  // Historial cronológico de abonos del deudor activo (saldo corrido exacto Decimal.js)
+  const accountHistory = useMemo(
+    () => (activeAccount ? buildPaymentHistory(activeAccount.sales) : []),
+    [activeAccount]
+  );
 
   const visibleHistory = useMemo(() => {
     if (historyFilter === 'selected' && selectedSale) {
@@ -434,27 +233,36 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
     logoUrl: userData?.logoUrl,
   };
 
+  const creditActor = {
+    companyId: userData?.companyId || companyId || 'local',
+    userId: currentUser?.uid || currentUser?.id || 'local',
+    userName: currentUser?.name || userData?.name || 'Caja',
+    currency,
+  };
+
   const handleSavePayDate = async () => {
     if (!activeAccount || !editedPayDate || isUpdatingDate) return;
     const targets = paymentScope === 'all' ? activeAccount.pendingSales : selectedSale ? [selectedSale] : [];
-    if (targets.length === 0) return;
+    const planRes = planDueDateUpdate({
+      targets,
+      dueDate: editedPayDate,
+      customerName: activeAccount.customer.name,
+      scope: paymentScope,
+      actor: creditActor,
+    });
+    if (!planRes.ok) {
+      showToast?.(planRes.error.message, 'error');
+      return;
+    }
 
     setIsUpdatingDate(true);
     try {
-      for (const sale of targets) {
-        const targetId = sale.docId || sale.id;
-        await store.sales.update(targetId, { dueDate: editedPayDate });
+      const res = await applyCreditPlan(planRes.value);
+      if (!res.ok) {
+        showToast?.(res.error.message, 'error');
+        return;
       }
-      if (showToast) {
-        showToast(
-          targets.length > 1
-            ? `Fecha de pago actualizada a ${editedPayDate} en ${targets.length} facturas.`
-            : `Fecha de pago de factura #${targets[0].id} actualizada a ${editedPayDate}.`,
-          'success'
-        );
-      }
-    } catch (err: any) {
-      if (showToast) showToast(err?.message || 'No se pudo actualizar la fecha de pago.', 'error');
+      showToast?.(res.value.toastMessage, 'success');
     } finally {
       setIsUpdatingDate(false);
     }
@@ -464,154 +272,42 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
     e.preventDefault();
     if (!activeAccount || isSaving) return;
 
-    const amount = roundMoney(parseFloat(abonoAmount));
-    if (!Number.isFinite(amount) || amount <= 0) {
-      if (showToast) showToast('Ingresa un monto de abono válido mayor a 0.', 'error');
-      return;
-    }
-    if (amount > activeMaxPayable + 0.01) {
-      if (showToast) {
-        showToast(
-          `El abono (${currency}${amount.toFixed(2)}) supera el saldo pendiente (${currency}${activeMaxPayable.toFixed(2)}).`,
-          'error'
-        );
-      }
-      return;
-    }
+    const ctx = createCreditPlanContext();
+    const planRes =
+      paymentScope === 'all'
+        ? planFifoAccountPayment({
+            account: activeAccount,
+            rawAmount: abonoAmount,
+            method: abonoMethod,
+            note: abonoNote,
+            actor: creditActor,
+            ctx,
+          })
+        : planSingleInvoicePayment({
+            sale: selectedSale,
+            customerName: activeAccount.customer.name,
+            rawAmount: abonoAmount,
+            method: abonoMethod,
+            note: abonoNote,
+            actor: creditActor,
+            ctx,
+          });
 
-    const now = new Date();
-    const dateStr = toDayKey(now);
-    const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    const receivedBy = currentUser?.name || userData?.name || 'Caja';
+    if (!planRes.ok) {
+      showToast?.(planRes.error.message, 'error');
+      return;
+    }
 
     setIsSaving(true);
     try {
-      if (paymentScope === 'all') {
-        // Distribución FIFO de la deuda más antigua a la más reciente
-        let remainingToApply = amount;
-        const fifoSales = [...activeAccount.pendingSales].sort((a, b) =>
-          String(a.date || a.createdAt || '').localeCompare(String(b.date || b.createdAt || ''))
-        );
-        const touchedInvoiceIds: string[] = [];
-
-        const tx = store.batch();
-        for (const sale of fifoSales) {
-          if (remainingToApply <= 0.01) break;
-          const bal = getSaleBalanceDue(sale);
-          if (bal <= 0.01) continue;
-          const applyHere = Math.min(bal, remainingToApply);
-          const existingPayments = getCreditPayments(sale);
-          const newPayment: CreditPayment = {
-            id: `ABP-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            date: dateStr,
-            time: timeStr,
-            amount: roundMoney(applyHere),
-            method: abonoMethod,
-            receivedBy,
-            note: abonoNote.trim() || 'Pago global a cuenta (FIFO)',
-          };
-          const updatedPayments = [...existingPayments, newPayment];
-          const newPaid = addMoney(...updatedPayments.map((p) => p.amount));
-          const newBal = Math.max(0, subMoney(sale.total, newPaid));
-          const finalBal = newBal <= 0.01 ? 0 : newBal;
-
-          tx.sales.update(sale.docId || sale.id, {
-            creditPayments: updatedPayments,
-            amountPaid: newPaid,
-            balanceDue: finalBal,
-            creditStatus: finalBal === 0 ? 'paid' : 'partial',
-          });
-          touchedInvoiceIds.push(`#${sale.id}`);
-          remainingToApply = Math.max(0, subMoney(remainingToApply, applyHere));
-        }
-        await tx.commit('No se pudo registrar el abono global a crédito.');
-
-        const newTotalBalance = Math.max(0, subMoney(activeAccount.totalBalance, amount));
-        const summaryPayment: CreditPayment = {
-          id: `ABP-${Date.now()}`,
-          date: dateStr,
-          time: timeStr,
-          amount,
-          method: abonoMethod,
-          receivedBy,
-          note: abonoNote.trim() || `Aplicado a ${touchedInvoiceIds.join(', ')}`,
-        };
-        setLastReceipt({
-          sale: {
-            id: touchedInvoiceIds.length === 1 ? touchedInvoiceIds[0].replace('#', '') : `CUENTA (${touchedInvoiceIds.length} FACT.)`,
-            client: activeAccount.customer.name,
-            clientRnc: activeAccount.customer.documentId,
-            total: activeAccount.totalBilled,
-          },
-          payment: summaryPayment,
-          newBalance: newTotalBalance,
-          label: `Aplicado a ${touchedInvoiceIds.join(', ')}`,
-        });
-        setAbonoNote('');
-        if (currentUser && (userData?.companyId || companyId || 'local')) {
-          void store.auditLogs.log({
-            companyId: userData?.companyId || companyId || 'local',
-            userId: currentUser.uid || currentUser.id,
-            userName: receivedBy,
-            action: 'Abono Global a Crédito',
-            details: `Abono global de ${currency}${amount.toFixed(2)} (${abonoMethod}) para ${activeAccount.customer.name} aplicado a ${touchedInvoiceIds.join(', ')}.`,
-            severity: 'info',
-          });
-        }
-        if (showToast) {
-          showToast(
-            newTotalBalance <= 0.01
-              ? `Cuenta completa de ${activeAccount.customer.name} saldada.`
-              : `Abono global de ${currency}${amount.toFixed(2)} registrado.`,
-            'success'
-          );
-        }
-      } else if (selectedSale) {
-        const existingPayments = getCreditPayments(selectedSale);
-        const newPayment: CreditPayment = {
-          id: `ABP-${Date.now()}`,
-          date: dateStr,
-          time: timeStr,
-          amount,
-          method: abonoMethod,
-          receivedBy,
-          note: abonoNote.trim(),
-        };
-        const updatedPayments = [...existingPayments, newPayment];
-        const newPaid = addMoney(...updatedPayments.map((p) => p.amount));
-        const newBal = Math.max(0, subMoney(selectedSale.total, newPaid));
-        const finalBal = newBal <= 0.01 ? 0 : newBal;
-
-        await store.sales.update(selectedSale.docId || selectedSale.id, {
-          creditPayments: updatedPayments,
-          amountPaid: newPaid,
-          balanceDue: finalBal,
-          creditStatus: finalBal === 0 ? 'paid' : 'partial',
-        });
-
-        setLastReceipt({ sale: selectedSale, payment: newPayment, newBalance: finalBal });
-        setAbonoNote('');
-        if (currentUser && (userData?.companyId || companyId || 'local')) {
-          void store.auditLogs.log({
-            companyId: userData?.companyId || companyId || 'local',
-            userId: currentUser.uid || currentUser.id,
-            userName: receivedBy,
-            action: 'Abono a Factura a Crédito',
-            details: `Abono de ${currency}${amount.toFixed(2)} (${abonoMethod}) a factura #${selectedSale.id} de ${activeAccount.customer.name}. Saldo restante: ${currency}${finalBal.toFixed(2)}.`,
-            severity: 'info',
-          });
-        }
-        if (showToast) {
-          showToast(
-            finalBal === 0
-              ? `Factura #${selectedSale.id} saldada por completo.`
-              : `Abono de ${currency}${amount.toFixed(2)} registrado.`,
-            'success'
-          );
-        }
+      const res = await applyCreditPlan(planRes.value);
+      if (!res.ok) {
+        showToast?.(res.error.message, 'error');
+        return;
       }
-    } catch (err: any) {
-      if (showToast) showToast(err?.message || 'No se pudo registrar el abono.', 'error');
+      setLastReceipt(res.value.receipt);
+      setAbonoNote('');
+      showToast?.(res.value.toastMessage, 'success');
     } finally {
       setIsSaving(false);
     }
@@ -739,7 +435,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
             <label className="pos-form-label">Ordenar por</label>
             <RadixSelect
               value={sortBy}
-              onValueChange={(v) => setSortBy(v as SortMode)}
+              onValueChange={(v) => setSortBy(v as DebtorSortMode)}
               options={SORT_OPTIONS}
               ariaLabel="Ordenar cuentas"
             />
@@ -842,7 +538,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
                         </div>
                       </div>
                       <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                        <div className="pos-num" style={{ fontSize: '0.96rem', fontWeight: 800, color: acc.totalBalance > 0.01 ? 'var(--pos-credit-text)' : 'var(--accent-success)' }}>
+                        <div className="pos-num" style={{ fontSize: '0.96rem', fontWeight: 800, color: acc.totalBalance > 0 ? 'var(--pos-credit-text)' : 'var(--accent-success)' }}>
                           {currency}{acc.totalBalance.toFixed(2)}
                         </div>
                         <div className="pos-num" style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
@@ -855,7 +551,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
                       <span className="pos-num" style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
                         {acc.oldestPendingDate ? `Debe desde ${acc.oldestPendingDate}` : 'Sin deuda activa'}
                       </span>
-                      {acc.totalBalance > 0.01 ? (
+                      {acc.totalBalance > 0 ? (
                         <span
                           className="pos-num"
                           style={{
@@ -964,7 +660,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
               >
                 <div style={{ padding: '10px 16px', borderRight: '1px solid var(--border-light)' }}>
                   <div style={{ fontSize: '0.7rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Saldo pendiente</div>
-                  <div className="pos-num" style={{ fontSize: '1.15rem', fontWeight: 800, color: activeAccount.totalBalance > 0.01 ? 'var(--pos-credit-text)' : 'var(--accent-success)' }}>
+                  <div className="pos-num" style={{ fontSize: '1.15rem', fontWeight: 800, color: activeAccount.totalBalance > 0 ? 'var(--pos-credit-text)' : 'var(--accent-success)' }}>
                     {currency}{activeAccount.totalBalance.toFixed(2)}
                   </div>
                 </div>
@@ -983,7 +679,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
                 <div style={{ padding: '10px 16px' }}>
                   <div style={{ fontSize: '0.7rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Días de deuda</div>
                   <div className="pos-num" style={{ fontSize: '1.05rem', fontWeight: 800, color: activeAccount.debtDays >= 30 ? 'var(--accent-danger)' : 'var(--text-primary)', marginTop: '2px' }}>
-                    {activeAccount.totalBalance > 0.01 ? `${activeAccount.debtDays} días` : '0 días'}
+                    {activeAccount.totalBalance > 0 ? `${activeAccount.debtDays} días` : '0 días'}
                   </div>
                 </div>
               </div>
@@ -1020,7 +716,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
                     const bal = getSaleBalanceDue(sale);
                     const status = getCreditStatus(sale);
                     const isActiveInv = paymentScope === 'invoice' && selectedSale?.id === sale.id;
-                    const saleDays = bal > 0.01 && sale.date ? Math.max(0, getDaysBetweenIso(sale.date, todayIso) || 0) : 0;
+                    const saleDays = bal > 0 && sale.date ? Math.max(0, getDaysBetweenIso(sale.date, todayIso) || 0) : 0;
                     return (
                       <button
                         key={sale.id}
@@ -1047,7 +743,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
                           </span>
                         </div>
                         <div className="pos-num" style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
-                          {sale.date} {bal > 0.01 ? `(${saleDays}d)` : ''}
+                          {sale.date} {bal > 0 ? `(${saleDays}d)` : ''}
                         </div>
                       </button>
                     );
@@ -1055,7 +751,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
                 </div>
 
                 {/* Fecha programada de pago editable */}
-                {activeMaxPayable > 0.01 && (
+                {activeMaxPayable > 0 && (
                   <div
                     style={{
                       display: 'flex',
@@ -1115,7 +811,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
                         const qty = Number(it.quantity) || 1;
                         const price = Number(it.price) || 0;
                         const disc = Number(it.discount) || 0;
-                        const line = roundMoney(price * qty * (1 - disc / 100));
+                        const line = calcLineTotal(price, qty, disc);
                         return (
                           <tr key={`${it.id || idx}-${idx}`}>
                             <td style={{ padding: '7px 12px 7px 20px', fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary)' }}>
@@ -1139,7 +835,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
               )}
 
               {/* Formulario de Registro de Abono */}
-              {activeMaxPayable > 0.01 ? (
+              {activeMaxPayable > 0 ? (
                 <form
                   onSubmit={handleRegisterPayment}
                   style={{

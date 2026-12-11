@@ -181,7 +181,7 @@ export function computePricing(
     deliveryFee,
     total,
     creditDownPayment,
-    creditBalancePreview: creditBalancePreview <= 0.01 ? 0 : creditBalancePreview,
+    creditBalancePreview,
   };
 }
 
@@ -277,8 +277,7 @@ function computeCreditState(
     return { isCredit: false, amountPaid: nextTotal, balanceDue: 0, creditStatus: 'paid' };
   }
   const paid = roundMoney(Math.max(0, Math.min(nextTotal, existingPaid)));
-  const rawBal = Math.max(0, subMoney(nextTotal, paid));
-  const balanceDue = rawBal <= 0.01 ? 0 : rawBal;
+  const balanceDue = Math.max(0, subMoney(nextTotal, paid));
   const creditStatus: CreditStatus = balanceDue === 0 ? 'paid' : paid > 0 ? 'partial' : 'pending';
   return { isCredit: true, amountPaid: paid, balanceDue, creditStatus };
 }

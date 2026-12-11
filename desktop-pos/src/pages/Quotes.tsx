@@ -18,7 +18,7 @@ import { useAuth } from '../context/AuthContext';
 import { store, type SavedQuote } from '../services/store';
 import { normalizeString, smartSearch } from '../utils/searchEngine';
 import { addMoney, calcLineTotal, mulMoney, roundMoney, roundQty } from '../utils/money';
-import { addDaysToIsoDate } from '../utils/creditHelpers';
+import { addDaysToIsoDate } from '../domain/credits';
 import { toDayKey } from '../utils/dateRanges';
 import { printQuoteTicket } from '../utils/ticketPrinter';
 import RadixSelect from '../components/ui/RadixSelect';

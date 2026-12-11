@@ -5,7 +5,8 @@ import CustomerFormModal from '../components/customers/CustomerFormModal';
 import CustomerPricesModal from '../components/customers/CustomerPricesModal';
 import { useAuth } from '../context/AuthContext';
 import { store } from '../services/store';
-import { getSaleBalanceDue, isCreditSale, roundMoney } from '../utils/creditHelpers';
+import { getSaleBalanceDue, isCreditSale } from '../domain/credits';
+import { addMoney } from '../utils/money';
 
 const Customers = ({
   customers,
@@ -32,10 +33,10 @@ const Customers = ({
 
   const totalAccountsReceivable = useMemo(
     () =>
-      roundMoney(
-        salesHistory
+      addMoney(
+        ...salesHistory
           .filter((s) => s.status !== 'returned' && isCreditSale(s))
-          .reduce((acc, s) => acc + getSaleBalanceDue(s), 0)
+          .map((s) => getSaleBalanceDue(s))
       ),
     [salesHistory]
   );
@@ -136,8 +137,8 @@ const Customers = ({
               ? `Cuentas por Cobrar (${currency}${totalAccountsReceivable.toFixed(2)})`
               : 'Cuentas por Cobrar'}
           </button>
-          <button 
-            className="btn btn-primary" 
+          <button
+            className="btn btn-primary"
             style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
             onClick={() => {
               setEditingCustomer(null);
@@ -151,23 +152,23 @@ const Customers = ({
 
       <div style={{ marginBottom: '24px', display: 'flex', gap: '16px', alignItems: 'center' }}>
         <div style={{ position: 'relative', flex: 1 }}>
-          <div style={{ 
-            position: 'absolute', left: 0, top: 0, bottom: 0, width: '48px', 
+          <div style={{
+            position: 'absolute', left: 0, top: 0, bottom: 0, width: '48px',
             display: 'flex', alignItems: 'center', justifyContent: 'center',
             background: 'transparent', borderTopLeftRadius: '12px', borderBottomLeftRadius: '12px'
           }}>
             <Search size={20} color="var(--text-muted)" />
           </div>
-          <input 
-            type="text" 
-            placeholder="Buscar cliente por nombre o Cédula/RNC..." 
+          <input
+            type="text"
+            placeholder="Buscar cliente por nombre o Cédula/RNC..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            style={{ 
-              width: '100%', padding: '16px 20px 16px 48px', 
-              fontSize: '1rem', color: 'var(--text-primary)', 
-              background: 'var(--bg-card)', 
-              border: '1px solid var(--border-light)', 
+            style={{
+              width: '100%', padding: '16px 20px 16px 48px',
+              fontSize: '1rem', color: 'var(--text-primary)',
+              background: 'var(--bg-card)',
+              border: '1px solid var(--border-light)',
               borderRadius: '12px',
               outline: 'none',
               boxShadow: searchTerm ? '0 0 0 2px var(--accent-primary)' : '0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06)',
@@ -177,13 +178,13 @@ const Customers = ({
             onBlur={(e) => e.target.style.boxShadow = searchTerm ? '0 0 0 2px var(--accent-primary)' : '0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06)'}
           />
         </div>
-        
+
         <div style={{ position: 'relative' }}>
-          <button 
-            style={{ 
-              display: 'flex', alignItems: 'center', gap: '8px', 
+          <button
+            style={{
+              display: 'flex', alignItems: 'center', gap: '8px',
               padding: '0 24px', height: '54px',
-              background: statusFilter !== 'Todos' ? 'var(--accent-primary)' : 'var(--bg-card)', 
+              background: statusFilter !== 'Todos' ? 'var(--accent-primary)' : 'var(--bg-card)',
               border: '1px solid',
               borderColor: statusFilter !== 'Todos' ? 'var(--accent-primary)' : 'var(--border-light)',
               borderRadius: '12px', color: statusFilter !== 'Todos' ? 'white' : 'var(--text-primary)',
@@ -194,7 +195,7 @@ const Customers = ({
           >
             <Filter size={20} /> {statusFilter !== 'Todos' ? statusFilter : 'Filtros'}
           </button>
-          
+
           {showFilters && (
             <div style={{
               position: 'absolute', top: '100%', right: 0, marginTop: '8px',
@@ -243,7 +244,7 @@ const Customers = ({
                   <button onClick={() => setActiveMenu(activeMenu === customer.id ? null : customer.id)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}>
                     <MoreVertical size={20} />
                   </button>
-                  
+
                   {activeMenu === customer.id && (
                     <div style={{
                       position: 'absolute', top: '100%', right: 0, marginTop: '4px',
@@ -270,7 +271,7 @@ const Customers = ({
                         Editar
                       </div>
                       {userData?.role === 'admin' && (
-                        <div 
+                        <div
                           onClick={() => handleDelete(customer.id)}
                           style={{ padding: '10px 16px', fontSize: '0.85rem', cursor: 'pointer', color: 'var(--accent-danger)' }} className="hover:bg-[var(--bg-app)]"
                         >
@@ -334,12 +335,12 @@ const Customers = ({
         )}
       </div>
 
-      <CustomerFormModal 
-        isOpen={isModalOpen} 
+      <CustomerFormModal
+        isOpen={isModalOpen}
         onClose={() => {
           setIsModalOpen(false);
           setEditingCustomer(null);
-        }} 
+        }}
         onSubmit={handleAddCustomer}
         initialData={editingCustomer}
       />

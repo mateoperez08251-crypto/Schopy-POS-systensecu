@@ -1,5 +1,7 @@
 import { useState, useEffect } from 'react';
 import { store } from '../services/store';
+import { getSaleBalanceDue, isCreditSale } from '../domain/credits';
+import { addMoney } from '../utils/money';
 
 const MONTH_NAMES = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
 const DAY_NAMES = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
@@ -122,9 +124,9 @@ const buildDashboard = (salesList: any[], mechanicsList: any[], filter: TimeFilt
     // Método de pago y saldo a crédito
     const method = sale.paymentMethod || 'Efectivo';
     paymentMethods[method] = round2((paymentMethods[method] || 0) + saleTotal);
-    if (sale.isCredit || String(method).toLowerCase() === 'crédito' || String(method).toLowerCase() === 'credito') {
-      const bal = sale.balanceDue !== undefined ? Number(sale.balanceDue) : Math.max(0, saleTotal - (Number(sale.amountPaid) || 0));
-      if (bal > 0) creditPending = round2(creditPending + bal);
+    if (isCreditSale(sale)) {
+      const bal = getSaleBalanceDue(sale);
+      if (bal > 0) creditPending = addMoney(creditPending, bal);
     }
 
     // Clientes

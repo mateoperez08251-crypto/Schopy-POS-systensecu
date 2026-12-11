@@ -17,7 +17,7 @@ import { useAuth } from '../context/AuthContext';
 import { getLocalStoreSettings } from '../services/uiPrefsStorage';
 import { getSaleDayKey, toDayKey } from '../utils/dateRanges';
 import { addPdfHeaderLogo } from '../utils/storeLogo';
-import { getCreditPayments, getSaleBalanceDue, isCreditSale } from '../utils/creditHelpers';
+import { getCreditPayments, getSaleBalanceDue, isCreditSale } from '../domain/credits';
 import { addMoney, calcLineTotal, mulMoney, roundMoney, subMoney } from '../utils/money';
 import { saveExportedFileToDisk } from '../services/diskStorage';
 import { store } from '../services/store';

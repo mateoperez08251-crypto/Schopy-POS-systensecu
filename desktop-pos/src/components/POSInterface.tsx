@@ -24,13 +24,13 @@ import { normalizeString, smartSearch, isBarcodeLikeQuery, findExactBarcodeMatch
 import { toDayKey } from '../utils/dateRanges';
 import {
   addDaysToIsoDate,
+  getCustomerBalanceDue,
   getSaleBalanceDue,
   getSalePaidAmount,
   isCreditSale,
-  roundMoney,
-  saleBelongsToCustomer,
   type PaymentChannel,
-} from '../utils/creditHelpers';
+} from '../domain/credits';
+import { roundMoney } from '../utils/money';
 
 const MAX_CUSTOMER_SUGGESTIONS = 6;
 
@@ -174,14 +174,10 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
   const selectedCustomer = customers.find(c => c.id === selectedCustomerId);
   const customPrices: Record<string, number> = selectedCustomer?.customPrices || {};
   const customPriceCount = Object.keys(customPrices).length;
-  const selectedCustomerDebt = useMemo(() => {
-    if (!selectedCustomer) return 0;
-    return roundMoney(
-      salesHistory
-        .filter(s => s.status !== 'returned' && isCreditSale(s) && saleBelongsToCustomer(s, selectedCustomer))
-        .reduce((acc, s) => acc + getSaleBalanceDue(s), 0)
-    );
-  }, [selectedCustomer, salesHistory]);
+  const selectedCustomerDebt = useMemo(
+    () => (selectedCustomer ? getCustomerBalanceDue(salesHistory, selectedCustomer) : 0),
+    [selectedCustomer, salesHistory]
+  );
 
   const customerSuggestions = useMemo(() => {
     const term = normalizeString(clientName);
@@ -1011,7 +1007,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
         setPosAlert({ message: 'El abono inicial debe ser un número válido (0 o mayor).', type: 'error' });
         return;
       }
-      if (parsedDown > total + 0.01) {
+      if (parsedDown > total) {
         setPosAlert({
           message: `El abono inicial (${currency}${parsedDown.toFixed(2)}) no puede superar el total (${currency}${total.toFixed(2)}).`,
           type: 'error',
