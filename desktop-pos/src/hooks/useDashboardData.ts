@@ -1,6 +1,5 @@
 import { useState, useEffect } from 'react';
-import { subscribeToSales } from '../firebase/localSalesService';
-import { subscribeToMechanics } from '../firebase/localMechanicsService';
+import { store } from '../services/store';
 
 const MONTH_NAMES = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
 const DAY_NAMES = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
@@ -242,11 +241,11 @@ export const useDashboardData = (companyId: string | null, filter: TimeFilter = 
 
   useEffect(() => {
     if (!companyId) return;
-    const salesUnsub = subscribeToSales(companyId, (d) => {
+    const salesUnsub = store.sales.subscribe(companyId, (d) => {
       setRawSales(d);
       setLoading(false);
     });
-    const mechUnsub = subscribeToMechanics(companyId, (d) => {
+    const mechUnsub = store.mechanics.subscribe(companyId, (d) => {
       setRawMechanics(d);
     });
     return () => {

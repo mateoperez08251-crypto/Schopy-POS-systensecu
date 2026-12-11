@@ -9,18 +9,17 @@ import { useVoiceAssistant } from '../context/VoiceAssistantContext';
 import { searchByRnc } from '../utils/rncLookup';
 import { printQuoteTicket } from '../utils/ticketPrinter';
 
-import { logAuditEvent } from '../firebase/auditService';
-import { subscribeToMechanics } from '../firebase/localMechanicsService';
-import { addCustomer, subscribeToCustomers } from '../firebase/customersService';
-import { adjustInventoryStock } from '../firebase/inventoryService';
-import { addSale } from '../firebase/localSalesService';
-import { addQuote } from '../firebase/quotesService';
-import { isRepairBarcode, findRepairByCode, getRepairBalance, markRepairDelivered, getLocalRepairs, subscribeToRepairs } from '../firebase/repairsService';
-import type { RepairOrder } from '../firebase/repairsService';
+import { store } from '../services/store';
+import {
+  repairsDomain,
+  isRepairBarcode,
+  getRepairBalance,
+  type RepairOrder,
+} from '../domain/repairs';
 import { invoke } from '@tauri-apps/api/core';
 import Toast from './Toast';
 import RadixSelect from './ui/RadixSelect';
-import { addMoney, calcLineTotal, mulMoney, subMoney } from '../utils/money';
+import { saleModule, type PaymentMethod } from '../domain/sales';
 import { normalizeString, smartSearch, isBarcodeLikeQuery, findExactBarcodeMatch } from '../utils/searchEngine';
 import { toDayKey } from '../utils/dateRanges';
 import {
@@ -164,12 +163,12 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
 
   useEffect(() => {
     if (!effectiveCompanyId) return;
-    return subscribeToMechanics(effectiveCompanyId, (data) => setMechanics(data));
+    return store.mechanics.subscribe(effectiveCompanyId, (data) => setMechanics(data));
   }, [effectiveCompanyId]);
 
   useEffect(() => {
     if (!effectiveCompanyId) return;
-    return subscribeToCustomers(effectiveCompanyId, (data) => setCustomers(data));
+    return store.customers.subscribe(effectiveCompanyId, (data) => setCustomers(data));
   }, [effectiveCompanyId]);
 
   const selectedCustomer = customers.find(c => c.id === selectedCustomerId);
@@ -206,7 +205,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     if (!trimmedName || isSavingQuickCustomer) return;
     setIsSavingQuickCustomer(true);
     try {
-      const newId = await addCustomer(effectiveCompanyId, {
+      const created = await store.customers.create(effectiveCompanyId, {
         name: trimmedName,
         documentId: clientRnc.trim(),
         phone: clientPhone.trim(),
@@ -216,7 +215,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
         status: 'Activo',
         registeredDate: toDayKey(new Date()),
       });
-      setSelectedCustomerId(newId);
+      setSelectedCustomerId(created.id);
       setPosAlert({ message: `Cliente "${trimmedName}" guardado en el directorio.`, type: 'success' });
     } catch (err: any) {
       setPosAlert({ message: err?.message || 'No se pudo guardar el cliente.', type: 'error' });
@@ -246,33 +245,22 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     setDeliveryFee('');
   };
 
-  const getLevelPrice = (product: any, level: string) => {
-    if (level === 'frequent' && product.priceFrequent) return parseFloat(product.priceFrequent);
-    if (level === 'wholesale' && product.priceWholesale) return parseFloat(product.priceWholesale);
-    return parseFloat(product.price) || 0;
-  };
+  const getLevelPrice = (product: any, level: string) =>
+    saleModule.resolvePrice(product, { priceLevel: level as any }).regularPrice;
 
   const getCustomPrice = (product: any): number | null => {
-    const price = customPrices[product.id];
-    return price > 0 ? price : null;
+    const resolved = saleModule.resolvePrice(product, { customPrices });
+    return resolved.isCustomPrice ? resolved.price : null;
   };
 
-  const getPrice = (product: any, level: string) => getCustomPrice(product) ?? getLevelPrice(product, level);
+  const getPrice = (product: any, level: string) =>
+    saleModule.resolvePrice(product, { priceLevel: level as any, customPrices }).price;
 
   // Solo reacciona a cambios reales de precios: una actualización ajena del cliente no debe pisar el carrito.
   const customPricesKey = JSON.stringify(customPrices);
 
   useEffect(() => {
-    setCart(prev => prev.map(item => {
-      // item.price ya viene modificado, así que los precios base se leen del inventario.
-      const product = inventory.find(p => p.id === item.id) || item;
-      return {
-        ...item,
-        price: getPrice(product, priceLevel),
-        regularPrice: getLevelPrice(product, priceLevel),
-        isCustomPrice: getCustomPrice(product) !== null
-      };
-    }));
+    setCart(prev => saleModule.repriceCart(prev, inventory, { priceLevel, customPrices }));
   }, [priceLevel, selectedCustomerId, customPricesKey]);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -297,23 +285,23 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     ]);
   }, [inventory, selectedCategory, searchTerm]);
 
-  const subtotal = addMoney(...cart.map((item) => calcLineTotal(item.price, item.quantity, item.discount || 0)));
-  const tax = mulMoney(subtotal, taxRateVal);
-  const deliveryFeeVal = useMemo(() => {
-    if (!hasFeature('delivery') || deliveryFee.trim() === '') return 0;
-    const parsed = parseFloat(deliveryFee);
-    return Number.isFinite(parsed) && parsed > 0 ? roundMoney(parsed) : 0;
-  }, [hasFeature, deliveryFee]);
-  const total = addMoney(subtotal, tax, deliveryFeeVal);
-  const parsedCreditDownPayment = useMemo(() => {
-    if (!isCreditSaleMode || creditDownPayment.trim() === '') return 0;
-    const val = parseFloat(creditDownPayment);
-    return Number.isFinite(val) && val > 0 ? roundMoney(val) : 0;
-  }, [isCreditSaleMode, creditDownPayment]);
-  const creditBalancePreview = useMemo(
-    () => Math.max(0, subMoney(total, Math.min(total, parsedCreditDownPayment))),
-    [total, parsedCreditDownPayment]
+  const taxRatePercent = userData?.taxRate !== undefined ? Number(userData.taxRate) : 16;
+  const pricing = useMemo(
+    () =>
+      saleModule.previewCheckout(cart, {
+        taxEnabled,
+        taxRatePercent,
+        deliveryFee: hasFeature('delivery') ? deliveryFee : 0,
+        creditDownPayment: isCreditSaleMode ? creditDownPayment : 0,
+      }),
+    [cart, taxEnabled, taxRatePercent, hasFeature, deliveryFee, isCreditSaleMode, creditDownPayment]
   );
+  const subtotal = pricing.subtotal;
+  const tax = pricing.tax;
+  const deliveryFeeVal = pricing.deliveryFee;
+  const total = pricing.total;
+  const parsedCreditDownPayment = pricing.creditDownPayment;
+  const creditBalancePreview = pricing.creditBalancePreview;
 
   const cancelPendingSelection = () => {
     setPendingItem(null);
@@ -361,7 +349,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
         // Orden de reparación escaneada/escrita: se cobra en vez de buscar en inventario.
         if (repairsEnabled && document.activeElement === searchInputRef.current && isRepairBarcode(searchTerm) && !isPaymentModalOpen && !isCheckoutOpen) {
           e.preventDefault();
-          addRepairToCart(findRepairByCode(effectiveCompanyId, searchTerm));
+          addRepairToCart(repairsDomain.findByCode(effectiveCompanyId, searchTerm));
           setSearchTerm('');
           setPendingItem(null);
           return;
@@ -449,7 +437,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
   // Mantener sincronizadas las órdenes de reparación mientras el cajero está en POS (multi-PC)
   useEffect(() => {
     if (!repairsEnabled || !effectiveCompanyId) return;
-    const unsub = subscribeToRepairs(effectiveCompanyId, () => {});
+    const unsub = repairsDomain.hydrateScannerIndex(effectiveCompanyId);
     return () => unsub();
   }, [repairsEnabled, effectiveCompanyId]);
 
@@ -457,7 +445,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
   const repairCheckoutId = (location.state as any)?.repairCheckoutId as string | undefined;
   useEffect(() => {
     if (!repairCheckoutId || !repairsEnabled) return;
-    const order = getLocalRepairs(effectiveCompanyId).find(r => r.id === repairCheckoutId);
+    const order = repairsDomain.getCached(effectiveCompanyId).find(r => r.id === repairCheckoutId);
     addRepairToCart(order);
     navigate(location.pathname, { replace: true, state: null });
   }, [repairCheckoutId, repairsEnabled]);
@@ -492,20 +480,22 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     navigate(location.pathname, { replace: true, state: null });
   }, [incomingQuote]);
 
-  const nextNcfPreview = useMemo(() => {
-    if (!isVoucherMode || invoiceType === 'ticket') return '';
-    try {
-      const settingsStr = localStorage.getItem('schopy_store_settings');
-      const settings = settingsStr ? JSON.parse(settingsStr) : {};
-      if (invoiceType === 'credito') {
-        const seq = settings.ncfCreditoSequence || 1;
-        return `B01${String(seq).padStart(8, '0')}`;
-      }
-      const seq = settings.ncfConsumoSequence || 1;
-      return `B02${String(seq).padStart(8, '0')}`;
-    } catch {
-      return invoiceType === 'credito' ? 'B0100000001' : 'B0200000001';
+  const [nextNcfPreview, setNextNcfPreview] = useState('');
+
+  useEffect(() => {
+    if (!isVoucherMode || invoiceType === 'ticket') {
+      setNextNcfPreview('');
+      return;
     }
+    let active = true;
+    const kind = invoiceType === 'credito' ? 'B01' : 'B02';
+    saleModule.ncf.preview(kind).then((res) => {
+      if (!active) return;
+      setNextNcfPreview(res.ok ? res.value.ncf : '');
+    });
+    return () => {
+      active = false;
+    };
   }, [isVoucherMode, invoiceType, salesHistory.length]);
 
   const addToCart = (product: any) => {
@@ -533,31 +523,19 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
   };
 
   const checkProductCompliance = (product: any): boolean => {
-    const todayIso = toDayKey(new Date());
-    const expStr = String(product?.expirationDate || '').trim().slice(0, 10);
-    if (expStr && (hasFeature('expirationBatch') || hasFeature('pharmacyRx'))) {
-      if (expStr <= todayIso) {
-        setPosAlert({
-          message: `Producto vencido (${expStr}): "${product.name}" no debe venderse.`,
-          type: 'error',
-        });
-        return false;
-      }
-      const diffDays = Math.round(
-        (new Date(`${expStr}T12:00:00`).getTime() - new Date(`${todayIso}T12:00:00`).getTime()) / (1000 * 60 * 60 * 24)
-      );
-      if (diffDays <= 30) {
-        setPosAlert({
-          message: `Aviso de vencimiento: "${product.name}" vence el ${expStr} (en ${diffDays} días).`,
-          type: 'warning',
-        });
-      }
+    const res = saleModule.checkCompliance(product, {
+      features: {
+        expirationBatch: hasFeature('expirationBatch'),
+        pharmacyRx: hasFeature('pharmacyRx'),
+      },
+      todayIso: toDayKey(new Date()),
+    });
+    if (!res.allowed) {
+      setPosAlert({ message: res.blockingReason || 'Artículo bloqueado por cumplimiento.', type: 'error' });
+      return false;
     }
-    if (product?.requiresPrescription && hasFeature('pharmacyRx')) {
-      setPosAlert({
-        message: `"${product.name}" requiere receta médica. Verifica o registra la referencia de receta.`,
-        type: 'warning',
-      });
+    if (res.warnings.length > 0) {
+      setPosAlert({ message: res.warnings[0].message, type: 'warning' });
     }
     return true;
   };
@@ -621,14 +599,14 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
   const handleRemove = (id: number) => {
     const item = cart.find(i => i.id === id);
     if (item && currentUser && (userData?.companyId || 'local')) {
-      logAuditEvent(
-        userData?.companyId || 'local',
-        currentUser.uid || currentUser.id,
-        userData?.name || 'Usuario Local',
-        'Producto Eliminado',
-        `Se eliminó ${item.name} del carrito actual.`,
-        'warning'
-      );
+      void store.auditLogs.log({
+        companyId: userData?.companyId || 'local',
+        userId: currentUser.uid || currentUser.id,
+        userName: userData?.name || 'Usuario Local',
+        action: 'Producto Eliminado',
+        details: `Se eliminó ${item.name} del carrito actual.`,
+        severity: 'warning',
+      });
     }
     setCart(cart.filter(item => item.id !== id));
   };
@@ -669,7 +647,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     };
 
     try {
-      const saved = await addQuote(effectiveCompanyId, quotePayload);
+      const saved = await store.quotes.create(effectiveCompanyId, quotePayload);
       setPosAlert({ message: `Cotización #${saved.id} guardada en Ventas > Cotizaciones.`, type: 'success' });
     } catch {
       /* continúa con impresión aunque falle guardado */
@@ -705,14 +683,14 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     e.preventDefault();
     if (modifierItem) {
       if (modifierItem.discount && modifierItem.discount > 0 && currentUser && (userData?.companyId || 'local')) {
-        logAuditEvent(
-          userData?.companyId || 'local',
-          currentUser.uid || currentUser.id,
-          userData?.name || 'Usuario Local',
-          'Descuento Aplicado',
-          `Se aplicó un descuento del ${modifierItem.discount}% a ${modifierItem.name}.`,
-          'warning'
-        );
+        void store.auditLogs.log({
+          companyId: userData?.companyId || 'local',
+          userId: currentUser.uid || currentUser.id,
+          userName: userData?.name || 'Usuario Local',
+          action: 'Descuento Aplicado',
+          details: `Se aplicó un descuento del ${modifierItem.discount}% a ${modifierItem.name}.`,
+          severity: 'warning',
+        });
       }
       setCart(cart.map(item => item.id === modifierItem.id ? modifierItem : item));
       setModifierItem(null);
@@ -728,166 +706,79 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
     processPayment(paymentMethod === 'Efectivo' ? finalCash : undefined, paymentMethod);
   };
 
-  const processPayment = (
+  const processPayment = async (
     cashReceived?: number,
     method: string = 'Efectivo',
     creditInfo?: { downPayment: number; downPaymentMethod: PaymentChannel }
   ) => {
-    if (invoiceType === 'credito' && !clientRnc) {
-      setPosAlert({ message: 'Para Crédito Fiscal es obligatorio ingresar el RNC / Cédula del cliente.', type: 'error' });
-      return;
-    }
-
     const isCreditMethod = method === 'Crédito';
-    if (isCreditMethod && !clientName.trim()) {
-      setPosAlert({ message: 'Para registrar una venta a Crédito es obligatorio identificar al cliente.', type: 'error' });
-      return;
-    }
-
-    if (method === 'Efectivo' && cashReceived !== undefined && cashReceived < total) {
-      setPosAlert({ message: `El monto recibido (${currency}${cashReceived.toFixed(2)}) es menor al total de la compra (${currency}${total.toFixed(2)}).`, type: 'error' });
-      return;
-    }
-
     if (!isCreditMethod && cashReceived) setQuickCash(cashReceived);
     else setQuickCash(null);
     setIsCheckoutOpen(true);
     setCheckoutStep('processing');
-    
-    setTimeout(() => {
-      setCheckoutStep('success');
 
-      let generatedNcf = '';
-      if (invoiceType === 'consumo' || invoiceType === 'credito') {
-        try {
-          const settingsStr = localStorage.getItem('schopy_store_settings');
-          let settings = settingsStr ? JSON.parse(settingsStr) : {};
-          if (invoiceType === 'credito') {
-            const seq = settings.ncfCreditoSequence || 1;
-            generatedNcf = `B01${String(seq).padStart(8, '0')}`;
-            settings.ncfCreditoSequence = seq + 1;
-          } else {
-            const seq = settings.ncfConsumoSequence || 1;
-            generatedNcf = `B02${String(seq).padStart(8, '0')}`;
-            settings.ncfConsumoSequence = seq + 1;
-          }
-          localStorage.setItem('schopy_store_settings', JSON.stringify(settings));
-        } catch (e) {
-          console.error('Error generando NCF', e);
-        }
-      }
-
-      const saleDateStr = isVoucherMode ? saleDate : toDayKey(new Date());
-      const saleTimeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const paidNow = isCreditMethod ? roundMoney(Math.max(0, Math.min(total, creditInfo?.downPayment || 0))) : total;
-      const balanceDue = isCreditMethod ? roundMoney(Math.max(0, total - paidNow)) : 0;
-      const creditStatus = isCreditMethod
-        ? balanceDue <= 0.01
-          ? 'paid'
-          : paidNow > 0
-          ? 'partial'
-          : 'pending'
-        : 'paid';
-
-      const newSale: any = {
-        id: `TRX-${Math.floor(100000 + Math.random() * 900000)}`,
-        items: [...cart],
-        total,
-        client: clientName.trim(),
-        customerId: selectedCustomerId || null,
-        clientRnc,
-        clientPhone: clientPhone.trim(),
-        ncf: generatedNcf,
-        invoiceType,
-        address: clientAddress,
-        note: saleNote,
-        paymentMethod: method,
-        isCredit: isCreditMethod,
-        creditCustomerId: isCreditMethod ? selectedCustomerId || null : null,
-        amountPaid: paidNow,
-        balanceDue: balanceDue <= 0.01 ? 0 : balanceDue,
-        creditStatus,
-        dueDate: null,
-        creditTermDays: null,
-        creditPayments:
-          isCreditMethod && paidNow > 0
-            ? [
-                {
-                  id: `ABP-${Date.now()}`,
-                  date: saleDateStr,
-                  time: saleTimeStr,
-                  amount: paidNow,
-                  method: creditInfo?.downPaymentMethod || 'Efectivo',
-                  receivedBy: currentUser?.name || userData?.name || 'Caja',
-                  note: 'Abono inicial en POS',
-                  isDownPayment: true,
-                },
-              ]
-            : [],
+    const knownInventoryIds = new Set<string>(inventory.map((i: any) => String(i.id)));
+    const result = await saleModule.checkout({
+      companyId: effectiveCompanyId,
+      actor: {
+        id: currentUser?.uid || currentUser?.id || 'local',
+        name: userData?.name || currentUser?.name || 'Caja',
+      },
+      currency,
+      items: cart,
+      knownInventoryIds,
+      taxEnabled,
+      taxRatePercent,
+      deliveryFee: hasFeature('delivery') ? deliveryFeeVal : 0,
+      invoiceType,
+      paymentMethod: method as PaymentMethod,
+      cashReceived,
+      creditDownPayment: isCreditMethod ? creditInfo?.downPayment || 0 : 0,
+      creditDownPaymentMethod: creditInfo?.downPaymentMethod || 'Efectivo',
+      client: clientName.trim(),
+      customerId: selectedCustomerId || null,
+      clientRnc,
+      clientPhone: clientPhone.trim(),
+      address: clientAddress,
+      note: saleNote,
+      mechanicId: selectedMechanic || null,
+      priceLevel,
+      explicitDate: isVoucherMode ? saleDate : undefined,
+      complianceFeatures: {
+        expirationBatch: hasFeature('expirationBatch'),
+        pharmacyRx: hasFeature('pharmacyRx'),
+      },
+      drawerConfig: {
+        autoOpen: Boolean(userData?.autoOpenDrawer),
+        printerName: userData?.printerName,
+      },
+      extraMetadata: {
         voucherDocument: isVoucherMode ? voucherDocument : null,
-        mechanicId: selectedMechanic || null,
-        priceLevel,
         vehiclePlate: hasFeature('vehicleCompatibility') ? vehiclePlate.trim() : '',
         saleImei: hasFeature('imeiWarranty') ? saleImei.trim() : '',
         saleWarrantyDays: hasFeature('imeiWarranty') ? (parseInt(saleWarrantyDays, 10) || 0) : 0,
         prescriptionRef: hasFeature('pharmacyRx') ? prescriptionRef.trim() : '',
         deliveryDriver: hasFeature('delivery') ? deliveryDriver.trim() : '',
-        deliveryFee: hasFeature('delivery') ? deliveryFeeVal : 0,
-        // Solo el comprobante elige fecha; el POS puede llevar abierto desde ayer.
-        date: saleDateStr,
-        time: saleTimeStr,
-      };
-      setLastCompletedSale(newSale);
-      setSalesHistory([newSale, ...salesHistory]);
+      },
+    });
 
-      // Órdenes de reparación cobradas en esta venta: se marcan entregadas al guardar.
-      const repairIds: string[] = cart.filter(item => item.isRepair && item.repairId).map(item => String(item.repairId));
-      const markRepairs = () => {
-        repairIds.forEach(repairId => {
-          markRepairDelivered(repairId, newSale.id).catch(err => console.error('Error marcando reparación entregada:', err));
-        });
-      };
+    if (!result.ok) {
+      setIsCheckoutOpen(false);
+      setPosAlert({ message: result.error.message, type: 'error' });
+      return;
+    }
 
-      // Guardar en Firestore para sincronización
-      if (effectiveCompanyId) {
-        const saving = addSale(effectiveCompanyId, newSale);
-        if (repairIds.length > 0) {
-          Promise.resolve(saving).then(markRepairs).catch(err => console.error('Error guardando venta:', err));
-        }
-      } else if (repairIds.length > 0) {
-        markRepairs();
-      }
+    const newSale = result.value.sale;
+    setLastCompletedSale(newSale);
+    setSalesHistory([newSale, ...salesHistory]);
+    setCheckoutStep('success');
 
-      // Resta atómica: no depende de la lista en pantalla (que puede estar desactualizada)
-      cart.forEach(item => {
-        if (item.isRepair) return; // Los servicios de reparación no tocan inventario
-        const invItem = inventory.find(i => i.id === item.id);
-        const qty = Number(item.quantity) || 0;
-        if (invItem && qty > 0) {
-          adjustInventoryStock(invItem.id, -qty).catch(err => console.error('Error descontando stock:', err));
-        }
-      });
-
-      const shouldOpenDrawer =
-        (method === 'Efectivo') ||
-        (isCreditMethod && paidNow > 0 && creditInfo?.downPaymentMethod === 'Efectivo');
-      if (shouldOpenDrawer && userData?.autoOpenDrawer && userData?.printerName) {
-        handleOpenDrawer();
-      }
-
-      if (currentUser && (userData?.companyId || 'local')) {
-        logAuditEvent(
-          userData?.companyId || 'local',
-          currentUser.uid || currentUser.id,
-          userData?.name || 'Usuario Local',
-          isCreditMethod ? 'Venta a Crédito Registrada' : 'Venta Completada',
-          isCreditMethod
-            ? `Venta a Crédito #${newSale.id} para ${newSale.client} por ${currency}${newSale.total.toFixed(2)}. Abono inicial: ${currency}${paidNow.toFixed(2)}, Saldo pendiente: ${currency}${balanceDue.toFixed(2)}.`
-            : `Venta #${newSale.id} por ${currency}${newSale.total.toFixed(2)} (${newSale.paymentMethod}). ${newSale.items.length} productos.`,
-          'info'
-        );
-      }
-    }, 400);
+    const opWarning = result.value.warnings.find(
+      (w) => w.code === 'STOCK_ADJUST_FAILED' || w.code === 'REPAIR_DELIVERY_FAILED' || w.code === 'DRAWER_FAILED'
+    );
+    if (opWarning) {
+      setPosAlert({ message: opWarning.message, type: 'warning' });
+    }
   };
 
   const handleOpenDrawer = async () => {
@@ -1084,14 +975,14 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
 
   const clearCart = () => {
     if (cart.length > 0 && currentUser && (userData?.companyId || 'local')) {
-      logAuditEvent(
-        userData?.companyId || 'local',
-        currentUser.uid || currentUser.id,
-        userData?.name || 'Usuario Local',
-        'Carrito Cancelado',
-        `Se canceló una venta en progreso de ${currency}${total.toFixed(2)} con ${cart.length} productos.`,
-        'warning'
-      );
+      void store.auditLogs.log({
+        companyId: userData?.companyId || 'local',
+        userId: currentUser.uid || currentUser.id,
+        userName: userData?.name || 'Usuario Local',
+        action: 'Carrito Cancelado',
+        details: `Se canceló una venta en progreso de ${currency}${total.toFixed(2)} con ${cart.length} productos.`,
+        severity: 'warning',
+      });
     }
     setCart([]);
   };
@@ -1862,7 +1753,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({ salesHistory, setSalesHisto
                     maxHeight: '290px', overflowY: 'auto', zIndex: 100
                   }}>
                     {searchIsRepairCode ? (() => {
-                      const matchedRepair = findRepairByCode(effectiveCompanyId, searchTerm);
+                      const matchedRepair = repairsDomain.findByCode(effectiveCompanyId, searchTerm);
                       const bal = matchedRepair ? getRepairBalance(matchedRepair) : 0;
                       return (
                         <div

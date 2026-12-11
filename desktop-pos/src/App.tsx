@@ -39,10 +39,7 @@ import { useAuth } from './context/AuthContext';
 import { useBusiness } from './context/BusinessContext';
 import { useSeasonalTheme } from './context/SeasonalThemeContext';
 import BusinessTypeSetup from './pages/BusinessTypeSetup';
-import { subscribeToInventory } from './firebase/inventoryService';
-import { subscribeToCustomers } from './firebase/customersService';
-import { subscribeToSales } from './firebase/localSalesService';
-import { subscribeToSuppliers } from './firebase/suppliersService';
+import { store } from './services/store';
 import { startAutoBackupSchedule, triggerAutoBackup } from './services/autoBackup';
 import { initDataSyncSubsystem } from './services/lanSync';
 import { installGlobalErrorHandlers } from './services/errorReporter';
@@ -113,16 +110,16 @@ function App() {
   useEffect(() => {
     if (!effectiveCompanyId) return;
 
-    const unsubInventory = subscribeToInventory(effectiveCompanyId, (items) => {
+    const unsubInventory = store.inventory.subscribe(effectiveCompanyId, (items) => {
       setInventory(items);
     });
-    const unsubCustomers = subscribeToCustomers(effectiveCompanyId, (items) => {
+    const unsubCustomers = store.customers.subscribe(effectiveCompanyId, (items) => {
       setCustomers(items);
     });
-    const unsubSuppliers = subscribeToSuppliers(effectiveCompanyId, (items) => {
+    const unsubSuppliers = store.suppliers.subscribe(effectiveCompanyId, (items) => {
       setSuppliers(items);
     });
-    const unsubSales = subscribeToSales(effectiveCompanyId, (items) => {
+    const unsubSales = store.sales.subscribe(effectiveCompanyId, (items) => {
       setSalesHistory(
         items.sort((a: any, b: any) => {
           const da = a.createdAt || a.date || '';

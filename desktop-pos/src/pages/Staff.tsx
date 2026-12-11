@@ -1,8 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Search, Plus, Shield, User, Trash2, Wrench } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { subscribeToStaffLocal, addStaffLocal, deleteStaffLocal } from '../firebase/localStaffService';
-import { subscribeToMechanics, addMechanic, deleteMechanic } from '../firebase/localMechanicsService';
+import { store } from '../services/store';
 import { useBusiness } from '../context/BusinessContext';
 
 const StaffFormModal = ({ isOpen, onClose, onSubmit }: { isOpen: boolean, onClose: () => void, onSubmit: (data: any) => Promise<void> }) => {
@@ -171,8 +170,8 @@ const Staff = ({ showToast }: { showToast?: (m: string, t?: 'success'|'error'|'i
 
   useEffect(() => {
     if (!effectiveCompanyId) return;
-    const unsubStaff = subscribeToStaffLocal(effectiveCompanyId, (items) => setStaffList(items));
-    const unsubMechanics = subscribeToMechanics(effectiveCompanyId, (items) => setMechanicsList(items));
+    const unsubStaff = store.staff.subscribe(effectiveCompanyId, (items) => setStaffList(items));
+    const unsubMechanics = store.mechanics.subscribe(effectiveCompanyId, (items) => setMechanicsList(items));
     return () => {
       unsubStaff();
       unsubMechanics();
@@ -181,14 +180,14 @@ const Staff = ({ showToast }: { showToast?: (m: string, t?: 'success'|'error'|'i
 
   const handleAddStaff = async (data: any) => {
     if (!effectiveCompanyId) throw new Error('No hay empresa conectada');
-    await addStaffLocal(effectiveCompanyId, data);
+    await store.staff.create(effectiveCompanyId, data);
     if (showToast) showToast('Usuario registrado exitosamente', 'success');
   };
 
   const handleDeleteStaff = async (id: string, name: string) => {
     if (window.confirm(`¿Eliminar al usuario ${name}?`)) {
       try {
-        await deleteStaffLocal(id);
+        await store.staff.remove(id);
         if (showToast) showToast('Usuario eliminado', 'info');
       } catch (error: any) {
         if (showToast) showToast(`Error al eliminar: ${error.message}`, 'error');
@@ -198,14 +197,14 @@ const Staff = ({ showToast }: { showToast?: (m: string, t?: 'success'|'error'|'i
 
   const handleAddMechanic = async (data: any) => {
     if (!effectiveCompanyId) throw new Error('No hay empresa conectada');
-    await addMechanic(effectiveCompanyId, data);
+    await store.mechanics.create(effectiveCompanyId, data);
     if (showToast) showToast('Mecánico registrado exitosamente', 'success');
   };
 
   const handleDeleteMechanic = async (id: string, name: string) => {
     if (window.confirm(`¿Eliminar al mecánico ${name}?`)) {
       try {
-        await deleteMechanic(id);
+        await store.mechanics.remove(id);
         if (showToast) showToast('Mecánico eliminado', 'info');
       } catch (error: any) {
         if (showToast) showToast(`Error al eliminar: ${error.message}`, 'error');

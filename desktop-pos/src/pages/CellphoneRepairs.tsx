@@ -21,17 +21,15 @@ import {
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import {
+  repairsDomain,
   REPAIR_STATUS_META,
   REPAIR_STATUS_ORDER,
-  deleteRepair,
-  findRepairByCode,
   getRepairBalance,
   isRepairBarcode,
   normalizeRepairBarcode,
-  subscribeToRepairs,
   type RepairOrder,
   type RepairStatus,
-} from '../firebase/repairsService';
+} from '../domain/repairs';
 import { getRepairTimeInfo, formatDuration, SLA_COLORS } from '../utils/repairTime';
 import { createScanDetector } from '../utils/scanDetector';
 import { formatOrderNumber } from '../utils/repairTicketPrinter';
@@ -92,7 +90,7 @@ const CellphoneRepairs: React.FC<CellphoneRepairsProps> = ({ showToast }) => {
 
   useEffect(() => {
     setLoading(true);
-    const unsub = subscribeToRepairs(effectiveCompanyId, (data) => {
+    const unsub = repairsDomain.subscribe(effectiveCompanyId, (data) => {
       setRepairs(data);
       setLoading(false);
     });
@@ -114,7 +112,7 @@ const CellphoneRepairs: React.FC<CellphoneRepairsProps> = ({ showToast }) => {
       return (
         list.find((r) => String(r.barcode || '').toUpperCase() === normalized) ||
         list.find((r) => formatOrderNumber(r.orderNumber) === upper) ||
-        findRepairByCode(effectiveCompanyId, code) ||
+        repairsDomain.findByCode(effectiveCompanyId, code) ||
         (() => {
           const byImei = list.filter((r) => r.serialImei && String(r.serialImei).toUpperCase() === upper);
           return byImei.length === 1 ? byImei[0] : undefined;
@@ -300,7 +298,7 @@ const CellphoneRepairs: React.FC<CellphoneRepairsProps> = ({ showToast }) => {
     setRepairs((prev) => prev.filter((x) => x.id !== target.id));
     setDeleteTarget(null);
     try {
-      await deleteRepair(target.id);
+      await repairsDomain.remove(target.id);
       toast(`Orden ${formatOrderNumber(target.orderNumber)} eliminada`, 'success');
     } catch {
       setRepairs(previous);

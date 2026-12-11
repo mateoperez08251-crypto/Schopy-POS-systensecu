@@ -3,7 +3,7 @@ import TopNav from "../components/TopNav";
 import { ShieldAlert, AlertTriangle, Search, Filter, Play, CheckCircle2, Activity, Database, Clock } from "lucide-react";
 import VideoEvidenceModal from "../components/audit/VideoEvidenceModal";
 import { useAuth } from '../context/AuthContext';
-import { subscribeToAuditLogs, type AuditEvent } from '../firebase/auditService';
+import { store, formatAuditTime, type AuditEvent } from '../services/store';
 
 const INITIAL_INCIDENTS = [
   {
@@ -59,7 +59,7 @@ const Audit = () => {
 
   useEffect(() => {
     if (effectiveCompanyId) {
-      const unsubscribe = subscribeToAuditLogs(effectiveCompanyId, (logs) => {
+      const unsubscribe = store.auditLogs.subscribe(effectiveCompanyId, (logs) => {
         setSystemLogs(logs);
       });
       return () => unsubscribe();
@@ -303,7 +303,7 @@ const Audit = () => {
                     <tr key={log.id} style={{ borderBottom: '1px solid var(--border-light)' }} className="hover:bg-[var(--bg-app)]">
                       <td style={{ padding: '16px 20px', color: 'var(--text-secondary)' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <Clock size={14} /> {log.timestamp ? new Date(log.timestamp.seconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Ahora'}
+                          <Clock size={14} /> {formatAuditTime(log.timestamp)}
                         </div>
                       </td>
                       <td style={{ padding: '16px 20px', fontWeight: 600, color: 'var(--text-primary)' }}>{log.userName}</td>

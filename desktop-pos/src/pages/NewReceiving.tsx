@@ -18,9 +18,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { useAuth } from '../context/AuthContext';
-import { addReceivingLocal } from '../firebase/localReceivingsService';
-import { updateInventoryItem, adjustInventoryStock } from '../firebase/inventoryService';
-import { logAuditEvent } from '../firebase/auditService';
+import { store } from '../services/store';
 import { saveExportedFileToDisk } from '../services/diskStorage';
 import { filterSuppliers } from '../utils/suppliers';
 import { smartSearch, isBarcodeLikeQuery, findExactBarcodeMatch } from '../utils/searchEngine';
@@ -240,11 +238,10 @@ const NewReceiving = ({
     savingRef.current = true;
     setIsSaving(true);
     try {
-      const updatedInventory = [...inventory];
+      const tx = store.batch();
       for (const receivedItem of items) {
-        const invIndex = updatedInventory.findIndex((i) => i.id === receivedItem.id);
-        if (invIndex !== -1) {
-          const invProduct = updatedInventory[invIndex];
+        const invProduct = inventory.find((i) => i.id === receivedItem.id);
+        if (invProduct) {
           const isPackage = receivedItem.entryType === 'package';
           const unitsPerPkg = Math.max(1, Number(receivedItem.unitsPerPackage) || 1);
           const addedUnits = roundQty(isPackage ? receivedItem.quantity * unitsPerPkg : receivedItem.quantity);
@@ -258,19 +255,12 @@ const NewReceiving = ({
             updatesPayload.price = roundMoney(receivedItem.salePrice);
           }
 
-          updatedInventory[invIndex] = {
-            ...invProduct,
-            ...updatesPayload,
-            stock: roundQty((Number(invProduct.stock) || 0) + addedUnits),
-          };
-
-          await updateInventoryItem(invProduct.id, updatesPayload);
-          await adjustInventoryStock(invProduct.id, addedUnits);
+          tx.inventory.update(invProduct.id, updatesPayload);
+          tx.inventory.adjustStock(invProduct.id, addedUnits);
         }
       }
-      setInventory(updatedInventory);
 
-      const receivingRecord = await addReceivingLocal(effectiveCompanyId, {
+      const receivingRecord = tx.receivings.create(effectiveCompanyId, {
         date: entryDate ? `${entryDate}T${new Date().toTimeString().slice(0, 8)}` : new Date().toISOString(),
         supplier: resolvedSupplierName,
         supplierRnc: selectedSupplier?.rnc || '',
@@ -287,15 +277,17 @@ const NewReceiving = ({
         receivedItems: items,
       });
 
+      await tx.commit('No se pudo conectar con la PC Principal por LAN para guardar la entrada de mercancía.');
+
       if (currentUser && effectiveCompanyId) {
-        logAuditEvent(
-          effectiveCompanyId,
-          currentUser.uid || currentUser.id,
-          receivedBy.trim() || userData?.name || 'Admin',
-          'Entrada de Mercancía',
-          `Entrada #${receivingRecord.id.slice(-6)} de ${resolvedSupplierName}${invoiceNumber ? ` (Doc: ${invoiceNumber})` : ''}: ${items.length} línea(s), ${totalUnitsToAdd} uds, total ${currency}${grandTotalCost.toFixed(2)}.`,
-          'info'
-        );
+        void store.auditLogs.log({
+          companyId: effectiveCompanyId,
+          userId: currentUser.uid || currentUser.id,
+          userName: receivedBy.trim() || userData?.name || 'Admin',
+          action: 'Entrada de Mercancía',
+          details: `Entrada #${receivingRecord.id.slice(-6)} de ${resolvedSupplierName}${invoiceNumber ? ` (Doc: ${invoiceNumber})` : ''}: ${items.length} línea(s), ${totalUnitsToAdd} uds, total ${currency}${grandTotalCost.toFixed(2)}.`,
+          severity: 'info',
+        });
       }
 
       if (generatePdf) {

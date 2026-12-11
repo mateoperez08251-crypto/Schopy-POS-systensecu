@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Save, Smartphone, User, AlertTriangle, Wallet, ScanLine, Pencil } from 'lucide-react';
-import { addRepair, updateRepair, type RepairOrder, type NewRepairInput } from '../../firebase/repairsService';
-import { subscribeToCustomers } from '../../firebase/customersService';
+import { repairsDomain, type RepairOrder, type NewRepairInput } from '../../domain/repairs';
+import { store } from '../../services/store';
 import { useAuth } from '../../context/AuthContext';
 import { createScanDetector } from '../../utils/scanDetector';
 import { formatOrderNumber } from '../../utils/repairTicketPrinter';
@@ -184,7 +184,7 @@ const RegisterRepairModal: React.FC<RegisterRepairModalProps> = ({
       setTechnicians([]);
     }
     setTimeout(() => customerRef.current?.focus(), 50);
-    const unsub = subscribeToCustomers(effectiveCompanyId, (data) => setCustomers(Array.isArray(data) ? data : []));
+    const unsub = store.customers.subscribe(effectiveCompanyId, (data) => setCustomers(Array.isArray(data) ? data : []));
     return () => {
       if (typeof unsub === 'function') unsub();
     };
@@ -328,7 +328,7 @@ const RegisterRepairModal: React.FC<RegisterRepairModalProps> = ({
         deposit,
       };
       if (editingOrder) {
-        await updateRepair(editingOrder.id, {
+        await repairsDomain.update(editingOrder.id, {
           ...input,
           estimatedDeliveryAt: input.estimatedDeliveryAt || '',
         });
@@ -341,7 +341,7 @@ const RegisterRepairModal: React.FC<RegisterRepairModalProps> = ({
         onUpdated?.(updatedOrder);
         onClose();
       } else {
-        const order = await addRepair(effectiveCompanyId, input, currentUser?.name || userData?.name || '');
+        const order = await repairsDomain.create(effectiveCompanyId, input, currentUser?.name || userData?.name || '');
         showToast?.(`Orden #${String(order.orderNumber).padStart(4, '0')} registrada (${order.barcode})`, 'success');
         onCreated?.(order);
         setCreatedOrder(order);

@@ -1,7 +1,9 @@
 mod db;
+mod lan_server;
 
-use db::{sanitize_collection_name, SqliteStore};
-use serde::{Deserialize, Serialize};
+use db::{BatchError, BatchRequest, SqliteStore};
+use lan_server::{LanServerHandle, LanServerMeta};
+use serde::Serialize;
 use serde_json::Value;
 use std::env;
 use std::fs::{self, File};
@@ -9,11 +11,9 @@ use std::io::Write;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
-use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -25,7 +25,6 @@ const MODEL_FILENAME: &str = "qwen2.5-1.5b-instruct-q4_k_m.gguf";
 const MODEL_DOWNLOAD_URL: &str =
     "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf";
 const DEFAULT_LAN_PORT: u16 = 17420;
-const MAX_LAN_BODY_BYTES: usize = 32 * 1024 * 1024; // 32 MB
 
 struct VoiceAiState {
     child: Mutex<Option<Child>>,
@@ -36,9 +35,8 @@ struct DbState {
 }
 
 struct LanServerState {
-    running: Arc<AtomicBool>,
+    handle: Mutex<Option<LanServerHandle>>,
     port: Mutex<u16>,
-    server: Mutex<Option<Arc<Server>>>,
 }
 
 #[derive(Serialize)]
@@ -125,11 +123,19 @@ struct DbInfoResult {
     counts: serde_json::Map<String, Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StockAdjustPayload {
-    id: String,
-    delta: f64,
+struct NcfSequencesResult {
+    credito: u64,
+    consumo: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NcfAllocateResult {
+    sequence: u64,
+    ncf: String,
+    version: u64,
 }
 
 fn get_ai_dir() -> PathBuf {
@@ -306,250 +312,7 @@ fn kill_managed_engine(state: &VoiceAiState) {
     }
 }
 
-// ============================================================================
-// SERVIDOR HTTP/1.1 LAN REAL CON tiny_http + SQLITE WAL (PC PRINCIPAL)
-// ============================================================================
-
-fn build_json_response(status: u16, body: String) -> Response<std::io::Cursor<Vec<u8>>> {
-    let mut resp = Response::from_string(body).with_status_code(StatusCode(status));
-    for (k, v) in [
-        ("Content-Type", "application/json; charset=utf-8"),
-        ("Access-Control-Allow-Origin", "*"),
-        (
-            "Access-Control-Allow-Methods",
-            "GET, POST, PUT, DELETE, OPTIONS",
-        ),
-        ("Access-Control-Allow-Headers", "Content-Type"),
-    ] {
-        if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
-            resp.add_header(h);
-        }
-    }
-    resp
-}
-
-fn handle_lan_request(
-    mut request: tiny_http::Request,
-    port: u16,
-    store: Arc<SqliteStore>,
-    app_handle: AppHandle,
-) {
-    let method = request.method().clone();
-    let full_url = request.url().to_string();
-    let path = full_url.split('?').next().unwrap_or("/");
-
-    if method == Method::Options {
-        let _ = request.respond(build_json_response(200, "{}".into()));
-        return;
-    }
-
-    if path == "/api/ping" && method == Method::Get {
-        let payload = serde_json::json!({
-            "ok": true,
-            "app": "SchopyPOS",
-            "engine": "sqlite-wal",
-            "role": "principal",
-            "hostName": get_host_name(),
-            "port": port,
-            "version": store.version(),
-            "lanIps": detect_lan_ips()
-        })
-        .to_string();
-        let _ = request.respond(build_json_response(200, payload));
-        return;
-    }
-
-    if path == "/api/version" && method == Method::Get {
-        let payload = serde_json::json!({ "version": store.version() }).to_string();
-        let _ = request.respond(build_json_response(200, payload));
-        return;
-    }
-
-    if path == "/api/snapshot" && method == Method::Get {
-        match store.snapshot_all() {
-            Ok(map) => {
-                let _ = request.respond(build_json_response(200, Value::Object(map).to_string()));
-            }
-            Err(e) => {
-                let _ = request.respond(build_json_response(
-                    500,
-                    serde_json::json!({ "error": e }).to_string(),
-                ));
-            }
-        }
-        return;
-    }
-
-    // Leer cuerpo HTTP con límite de seguridad
-    if let Some(len) = request.body_length() {
-        if len > MAX_LAN_BODY_BYTES {
-            let _ = request.respond(build_json_response(
-                413,
-                r#"{"error":"payload_too_large"}"#.into(),
-            ));
-            return;
-        }
-    }
-
-    let mut body_str = String::new();
-    if matches!(method, Method::Post | Method::Put) {
-        if request.as_reader().read_to_string(&mut body_str).is_err() {
-            let _ = request.respond(build_json_response(400, r#"{"error":"read_error"}"#.into()));
-            return;
-        }
-        if body_str.len() > MAX_LAN_BODY_BYTES {
-            let _ = request.respond(build_json_response(
-                413,
-                r#"{"error":"payload_too_large"}"#.into(),
-            ));
-            return;
-        }
-    }
-
-    if let Some(rest) = path.strip_prefix("/api/collections/") {
-        let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-        if segs.is_empty() {
-            let _ = request.respond(build_json_response(
-                400,
-                r#"{"error":"missing_collection"}"#.into(),
-            ));
-            return;
-        }
-        let col_name = sanitize_collection_name(segs[0]);
-
-        // GET /api/collections/:name
-        if segs.len() == 1 && method == Method::Get {
-            match store.list_collection(&col_name) {
-                Ok(items) => {
-                    let json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
-                    let _ = request.respond(build_json_response(200, json));
-                }
-                Err(e) => {
-                    let _ = request.respond(build_json_response(
-                        500,
-                        serde_json::json!({ "error": e }).to_string(),
-                    ));
-                }
-            }
-            return;
-        }
-
-        // PUT /api/collections/:name
-        if segs.len() == 1 && method == Method::Put {
-            match serde_json::from_str::<Vec<Value>>(&body_str) {
-                Ok(items) => match store.replace_collection(&col_name, &items) {
-                    Ok(ver) => {
-                        let _ = app_handle.emit("lan-data-changed", col_name.clone());
-                        let _ = request.respond(build_json_response(
-                            200,
-                            serde_json::json!({ "ok": true, "version": ver }).to_string(),
-                        ));
-                    }
-                    Err(e) => {
-                        let _ = request.respond(build_json_response(
-                            500,
-                            serde_json::json!({ "error": e }).to_string(),
-                        ));
-                    }
-                },
-                Err(_) => {
-                    let _ = request.respond(build_json_response(
-                        400,
-                        r#"{"error":"invalid_json_array"}"#.into(),
-                    ));
-                }
-            }
-            return;
-        }
-
-        // POST /api/collections/:name/upsert
-        if segs.len() == 2 && segs[1] == "upsert" && method == Method::Post {
-            match serde_json::from_str::<Value>(&body_str) {
-                Ok(incoming) => match store.upsert_record(&col_name, &incoming) {
-                    Ok((id, ver)) => {
-                        let _ = app_handle.emit("lan-data-changed", col_name.clone());
-                        let _ = request.respond(build_json_response(
-                            200,
-                            serde_json::json!({ "ok": true, "id": id, "version": ver }).to_string(),
-                        ));
-                    }
-                    Err(e) => {
-                        let _ = request.respond(build_json_response(
-                            400,
-                            serde_json::json!({ "error": e }).to_string(),
-                        ));
-                    }
-                },
-                Err(_) => {
-                    let _ = request.respond(build_json_response(
-                        400,
-                        r#"{"error":"invalid_json"}"#.into(),
-                    ));
-                }
-            }
-            return;
-        }
-
-        // POST /api/collections/:name/adjust-stock
-        if segs.len() == 2 && segs[1] == "adjust-stock" && method == Method::Post {
-            match serde_json::from_str::<StockAdjustPayload>(&body_str) {
-                Ok(req) => match store.adjust_inventory_stock(&req.id, req.delta) {
-                    Ok((next_stock, ver)) => {
-                        let _ = app_handle.emit("lan-data-changed", "inventory".to_string());
-                        let _ = request.respond(build_json_response(
-                            200,
-                            serde_json::json!({
-                                "ok": true,
-                                "id": req.id,
-                                "stock": next_stock,
-                                "version": ver
-                            })
-                            .to_string(),
-                        ));
-                    }
-                    Err(e) => {
-                        let _ = request.respond(build_json_response(
-                            500,
-                            serde_json::json!({ "error": e }).to_string(),
-                        ));
-                    }
-                },
-                Err(_) => {
-                    let _ = request.respond(build_json_response(
-                        400,
-                        r#"{"error":"invalid_payload"}"#.into(),
-                    ));
-                }
-            }
-            return;
-        }
-
-        // DELETE /api/collections/:name/:id
-        if segs.len() == 2 && method == Method::Delete {
-            let decoded_id = urlencoding::decode(segs[1])
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|_| segs[1].to_string());
-            match store.delete_record(&col_name, &decoded_id) {
-                Ok(ver) => {
-                    let _ = app_handle.emit("lan-data-changed", col_name.clone());
-                    let _ = request.respond(build_json_response(
-                        200,
-                        serde_json::json!({ "ok": true, "version": ver }).to_string(),
-                    ));
-                }
-                Err(e) => {
-                    let _ = request.respond(build_json_response(
-                        500,
-                        serde_json::json!({ "error": e }).to_string(),
-                    ));
-                }
-            }
-            return;
-        }
-    }
-
-    let _ = request.respond(build_json_response(404, r#"{"error":"not_found"}"#.into()));
-}
+// El router HTTP/1.1 LAN desacoplado de Tauri vive en `src-tauri/src/lan_server.rs`
 
 // ============================================================================
 // COMANDOS TAURI — BASE DE DATOS SQLITE WAL, EXPORTACIONES Y RED LAN
@@ -624,6 +387,36 @@ fn db_adjust_stock(
 }
 
 #[tauri::command]
+fn db_execute_batch(request: BatchRequest, db_state: State<'_, DbState>) -> Value {
+    match db_state.store.execute_batch(&request) {
+        Ok(res) => serde_json::json!({
+            "ok": true,
+            "version": res.version,
+            "affectedCollections": res.affected_collections,
+            "applied": res.applied,
+        }),
+        Err(BatchError::PreconditionFailed { code, message }) => serde_json::json!({
+            "ok": false,
+            "errorKind": "precondition_failed",
+            "code": code,
+            "message": message,
+        }),
+        Err(BatchError::Validation { code, message }) => serde_json::json!({
+            "ok": false,
+            "errorKind": "validation",
+            "code": code,
+            "message": message,
+        }),
+        Err(BatchError::Internal { code, message }) => serde_json::json!({
+            "ok": false,
+            "errorKind": "internal",
+            "code": code,
+            "message": message,
+        }),
+    }
+}
+
+#[tauri::command]
 fn db_get_meta(key: String, db_state: State<'_, DbState>) -> Result<Option<String>, String> {
     db_state.store.get_meta(&key)
 }
@@ -631,6 +424,38 @@ fn db_get_meta(key: String, db_state: State<'_, DbState>) -> Result<Option<Strin
 #[tauri::command]
 fn db_set_meta(key: String, value: String, db_state: State<'_, DbState>) -> Result<(), String> {
     db_state.store.set_meta(&key, &value)
+}
+
+#[tauri::command]
+fn db_read_ncf_sequences(db_state: State<'_, DbState>) -> Result<NcfSequencesResult, String> {
+    let (credito, consumo) = db_state.store.read_ncf_sequences()?;
+    Ok(NcfSequencesResult { credito, consumo })
+}
+
+#[tauri::command]
+fn db_update_ncf_sequences(
+    credito: Option<u64>,
+    consumo: Option<u64>,
+    db_state: State<'_, DbState>,
+) -> Result<NcfSequencesResult, String> {
+    let (next_credito, next_consumo) = db_state.store.update_ncf_sequences(credito, consumo)?;
+    Ok(NcfSequencesResult {
+        credito: next_credito,
+        consumo: next_consumo,
+    })
+}
+
+#[tauri::command]
+fn db_allocate_ncf_sequence(
+    kind: String,
+    db_state: State<'_, DbState>,
+) -> Result<NcfAllocateResult, String> {
+    let (sequence, ncf, version) = db_state.store.allocate_ncf_sequence(&kind)?;
+    Ok(NcfAllocateResult {
+        sequence,
+        ncf,
+        version,
+    })
 }
 
 #[tauri::command]
@@ -750,8 +575,9 @@ fn start_lan_server(
     let _ = ensure_data_subfolders()?;
     let target_port = port.unwrap_or(DEFAULT_LAN_PORT);
 
-    if lan_state.running.load(Ordering::SeqCst) {
-        let active_port = *lan_state.port.lock().unwrap_or_else(|e| e.into_inner());
+    let mut handle_guard = lan_state.handle.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = handle_guard.as_ref() {
+        let active_port = existing.port();
         let urls = detect_lan_ips()
             .into_iter()
             .map(|ip| format!("http://{}:{}", ip, active_port))
@@ -765,53 +591,44 @@ fn start_lan_server(
     }
 
     let bind_addr = format!("0.0.0.0:{}", target_port);
-    let server = Arc::new(
-        Server::http(&bind_addr)
-            .map_err(|e| format!("No se pudo iniciar servidor LAN en puerto {}: {}", target_port, e))?,
-    );
+    let ips = detect_lan_ips();
+    let host_name = get_host_name();
+    let app_clone = app.clone();
 
-    lan_state.running.store(true, Ordering::SeqCst);
-    *lan_state.port.lock().unwrap_or_else(|e| e.into_inner()) = target_port;
-    *lan_state.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&server));
+    let handle = LanServerHandle::start(
+        &bind_addr,
+        Arc::clone(&db_state.store),
+        Arc::new(move |col: &str| {
+            let _ = app_clone.emit("lan-data-changed", col.to_string());
+        }),
+        LanServerMeta {
+            host_name: host_name.clone(),
+            lan_ips: ips.clone(),
+        },
+    )?;
 
-    let running_flag = Arc::clone(&lan_state.running);
-    let store = Arc::clone(&db_state.store);
+    let active_port = handle.port();
+    *handle_guard = Some(handle);
+    *lan_state.port.lock().unwrap_or_else(|e| e.into_inner()) = active_port;
 
-    std::thread::spawn(move || {
-        while running_flag.load(Ordering::SeqCst) {
-            match server.recv_timeout(Duration::from_millis(250)) {
-                Ok(Some(request)) => {
-                    let store_clone = Arc::clone(&store);
-                    let app_clone = app.clone();
-                    std::thread::spawn(move || {
-                        handle_lan_request(request, target_port, store_clone, app_clone);
-                    });
-                }
-                Ok(None) => continue,
-                Err(_) => break,
-            }
-        }
-    });
-
-    let urls = detect_lan_ips()
+    let urls = ips
         .into_iter()
-        .map(|ip| format!("http://{}:{}", ip, target_port))
+        .map(|ip| format!("http://{}:{}", ip, active_port))
         .collect();
 
     Ok(LanServerStatus {
         running: true,
-        port: target_port,
+        port: active_port,
         urls,
-        host_name: get_host_name(),
+        host_name,
     })
 }
 
 #[tauri::command]
 fn stop_lan_server(lan_state: State<'_, LanServerState>) -> Result<String, String> {
-    lan_state.running.store(false, Ordering::SeqCst);
-    if let Ok(mut guard) = lan_state.server.lock() {
-        if let Some(srv) = guard.take() {
-            srv.unblock();
+    if let Ok(mut guard) = lan_state.handle.lock() {
+        if let Some(handle) = guard.take() {
+            handle.stop();
         }
     }
     Ok("Servidor LAN detenido.".into())
@@ -819,7 +636,11 @@ fn stop_lan_server(lan_state: State<'_, LanServerState>) -> Result<String, Strin
 
 #[tauri::command]
 fn get_lan_server_status(lan_state: State<'_, LanServerState>) -> LanServerStatus {
-    let running = lan_state.running.load(Ordering::SeqCst);
+    let running = lan_state
+        .handle
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
     let port = *lan_state.port.lock().unwrap_or_else(|e| e.into_inner());
     let urls = detect_lan_ips()
         .into_iter()
@@ -1181,9 +1002,8 @@ pub fn run() {
             store: Arc::clone(&sqlite_store),
         })
         .manage(LanServerState {
-            running: Arc::new(AtomicBool::new(false)),
+            handle: Mutex::new(None),
             port: Mutex::new(DEFAULT_LAN_PORT),
-            server: Mutex::new(None),
         })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -1205,8 +1025,12 @@ pub fn run() {
             db_replace_collection,
             db_delete_record,
             db_adjust_stock,
+            db_execute_batch,
             db_get_meta,
             db_set_meta,
+            db_read_ncf_sequences,
+            db_update_ncf_sequences,
+            db_allocate_ncf_sequence,
             db_get_info,
             write_collection_file,
             read_collection_file,
@@ -1227,10 +1051,9 @@ pub fn run() {
                 kill_managed_engine(&state);
             }
             if let Some(lan) = app_handle.try_state::<LanServerState>() {
-                lan.running.store(false, Ordering::SeqCst);
-                if let Ok(mut guard) = lan.server.lock() {
-                    if let Some(srv) = guard.take() {
-                        srv.unblock();
+                if let Ok(mut guard) = lan.handle.lock() {
+                    if let Some(handle) = guard.take() {
+                        handle.stop();
                     }
                 }
             }

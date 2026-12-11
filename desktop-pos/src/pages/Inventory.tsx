@@ -29,7 +29,7 @@ import type { ExcelDeliveryMode, ExcelStyleMode, InventoryReportId } from '../ut
 import { openDataFolderInExplorer, revealFileInExplorer } from '../services/diskStorage';
 import { useAuth } from '../context/AuthContext';
 import { useBusiness } from '../context/BusinessContext';
-import { addInventoryItem, updateInventoryItem, deleteInventoryItem, adjustInventoryStock } from '../firebase/inventoryService';
+import { store } from '../services/store';
 import { addMoney, mulMoney } from '../utils/money';
 import RadixSelect from '../components/ui/RadixSelect';
 
@@ -301,9 +301,21 @@ const Inventory = ({
       });
     }
 
-    const results = await Promise.allSettled(toAdd.map((p) => addInventoryItem(currentCompanyId, p)));
-    const addedCount = results.filter((r) => r.status === 'fulfilled').length;
-    const failedCount = results.length - addedCount;
+    let addedCount = 0;
+    let failedCount = 0;
+    if (toAdd.length > 0) {
+      try {
+        const tx = store.batch();
+        for (const p of toAdd) {
+          tx.inventory.create(currentCompanyId, p);
+        }
+        await tx.commit('No se pudieron importar los productos.');
+        addedCount = toAdd.length;
+      } catch (err) {
+        console.error('Error importando productos en lote:', err);
+        failedCount = toAdd.length;
+      }
+    }
     const extras: string[] = [];
     if (skippedDuplicates) extras.push(`${skippedDuplicates} con código repetido`);
     if (skippedEmpty) extras.push(`${skippedEmpty} sin nombre`);
@@ -333,13 +345,18 @@ const Inventory = ({
         const originalStock = Math.max(0, Number(original?.stock) || 0);
         const newStock = Math.max(0, Number(productData.stock) || 0);
         const { stock: _ignored, ...otherFields } = productData;
-        await updateInventoryItem(productData.id, otherFields);
-        if (newStock !== originalStock || (Number(original?.stock) || 0) < 0) {
-          await adjustInventoryStock(productData.id, newStock - (Number(original?.stock) || 0));
+        const needsStockAdjust = newStock !== originalStock || (Number(original?.stock) || 0) < 0;
+        if (needsStockAdjust) {
+          const tx = store.batch();
+          tx.inventory.update(productData.id, otherFields);
+          tx.inventory.adjustStock(productData.id, newStock - (Number(original?.stock) || 0));
+          await tx.commit('No se pudo conectar con la PC Principal por LAN para actualizar el producto.');
+        } else {
+          await store.inventory.update(productData.id, otherFields);
         }
         showToast?.('Producto actualizado correctamente.', 'success');
       } else {
-        await addInventoryItem(currentCompanyId, productData);
+        await store.inventory.create(currentCompanyId, productData);
         showToast?.('Producto agregado exitosamente al inventario.', 'success');
       }
       setIsModalOpen(false);
@@ -354,7 +371,7 @@ const Inventory = ({
   const handleConfirmDelete = async () => {
     if (productToDelete?.id) {
       try {
-        await deleteInventoryItem(productToDelete.id);
+        await store.inventory.remove(productToDelete.id);
         showToast?.('Producto eliminado.', 'success');
       } catch (error) {
         console.error(error);

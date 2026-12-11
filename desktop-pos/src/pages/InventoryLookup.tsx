@@ -17,7 +17,7 @@ import {
   Calendar,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { adjustInventoryStock } from '../firebase/inventoryService';
+import { store } from '../services/store';
 import {
   findExactBarcodeMatch,
   isBarcodeLikeQuery,
@@ -323,7 +323,7 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
 
     setIsApplyingCount(true);
     try {
-      await adjustInventoryStock(selectedProduct.id, diff);
+      await store.inventory.adjustStock(selectedProduct.id, diff);
       if (showToast) {
         showToast(
           `Stock ajustado para "${selectedProduct.name}": ${current} → ${parsed} (${diff > 0 ? `+${diff}` : diff})`,
@@ -644,8 +644,8 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
                           background: isOut
                             ? 'rgba(239, 68, 68, 0.14)'
                             : isLow
-                            ? 'rgba(245, 158, 11, 0.14)'
-                            : 'rgba(16, 185, 129, 0.14)',
+                              ? 'rgba(245, 158, 11, 0.14)'
+                              : 'rgba(16, 185, 129, 0.14)',
                           color: isOut ? 'var(--accent-danger)' : isLow ? '#D97706' : 'var(--accent-success)',
                         }}
                       >
@@ -789,8 +789,8 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
                         diffPreview === 0
                           ? 'var(--accent-success)'
                           : diffPreview > 0
-                          ? 'var(--accent-primary)'
-                          : 'var(--accent-danger)',
+                            ? 'var(--accent-primary)'
+                            : 'var(--accent-danger)',
                       marginTop: '4px',
                     }}
                   >
@@ -810,8 +810,8 @@ const InventoryLookup: React.FC<InventoryLookupProps> = ({ inventory, showToast 
                 {isApplyingCount
                   ? 'Guardando ajuste...'
                   : diffPreview === 0
-                  ? 'Existencia cuadrada (sin diferencia)'
-                  : `Aplicar Ajuste (${diffPreview > 0 ? `+${diffPreview}` : diffPreview} uds)`}
+                    ? 'Existencia cuadrada (sin diferencia)'
+                    : `Aplicar Ajuste (${diffPreview > 0 ? `+${diffPreview}` : diffPreview} uds)`}
               </button>
             </div>
 

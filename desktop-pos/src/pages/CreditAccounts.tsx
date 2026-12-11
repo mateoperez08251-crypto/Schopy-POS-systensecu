@@ -16,8 +16,7 @@ import {
   PlusCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { updateSale } from '../firebase/localSalesService';
-import { logAuditEvent } from '../firebase/auditService';
+import { store } from '../services/store';
 import { normalizeString } from '../utils/searchEngine';
 import { addMoney, roundMoney, subMoney } from '../utils/money';
 import {
@@ -444,7 +443,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
     try {
       for (const sale of targets) {
         const targetId = sale.docId || sale.id;
-        await updateSale(targetId, { dueDate: editedPayDate });
+        await store.sales.update(targetId, { dueDate: editedPayDate });
       }
       if (showToast) {
         showToast(
@@ -495,6 +494,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
         );
         const touchedInvoiceIds: string[] = [];
 
+        const tx = store.batch();
         for (const sale of fifoSales) {
           if (remainingToApply <= 0.01) break;
           const bal = getSaleBalanceDue(sale);
@@ -515,7 +515,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
           const newBal = Math.max(0, subMoney(sale.total, newPaid));
           const finalBal = newBal <= 0.01 ? 0 : newBal;
 
-          await updateSale(sale.docId || sale.id, {
+          tx.sales.update(sale.docId || sale.id, {
             creditPayments: updatedPayments,
             amountPaid: newPaid,
             balanceDue: finalBal,
@@ -524,6 +524,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
           touchedInvoiceIds.push(`#${sale.id}`);
           remainingToApply = Math.max(0, subMoney(remainingToApply, applyHere));
         }
+        await tx.commit('No se pudo registrar el abono global a crédito.');
 
         const newTotalBalance = Math.max(0, subMoney(activeAccount.totalBalance, amount));
         const summaryPayment: CreditPayment = {
@@ -548,14 +549,14 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
         });
         setAbonoNote('');
         if (currentUser && (userData?.companyId || companyId || 'local')) {
-          logAuditEvent(
-            userData?.companyId || companyId || 'local',
-            currentUser.uid || currentUser.id,
-            receivedBy,
-            'Abono Global a Crédito',
-            `Abono global de ${currency}${amount.toFixed(2)} (${abonoMethod}) para ${activeAccount.customer.name} aplicado a ${touchedInvoiceIds.join(', ')}.`,
-            'info'
-          );
+          void store.auditLogs.log({
+            companyId: userData?.companyId || companyId || 'local',
+            userId: currentUser.uid || currentUser.id,
+            userName: receivedBy,
+            action: 'Abono Global a Crédito',
+            details: `Abono global de ${currency}${amount.toFixed(2)} (${abonoMethod}) para ${activeAccount.customer.name} aplicado a ${touchedInvoiceIds.join(', ')}.`,
+            severity: 'info',
+          });
         }
         if (showToast) {
           showToast(
@@ -581,7 +582,7 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
         const newBal = Math.max(0, subMoney(selectedSale.total, newPaid));
         const finalBal = newBal <= 0.01 ? 0 : newBal;
 
-        await updateSale(selectedSale.docId || selectedSale.id, {
+        await store.sales.update(selectedSale.docId || selectedSale.id, {
           creditPayments: updatedPayments,
           amountPaid: newPaid,
           balanceDue: finalBal,
@@ -591,14 +592,14 @@ const CreditAccounts: React.FC<CreditAccountsProps> = ({ customers, salesHistory
         setLastReceipt({ sale: selectedSale, payment: newPayment, newBalance: finalBal });
         setAbonoNote('');
         if (currentUser && (userData?.companyId || companyId || 'local')) {
-          logAuditEvent(
-            userData?.companyId || companyId || 'local',
-            currentUser.uid || currentUser.id,
-            receivedBy,
-            'Abono a Factura a Crédito',
-            `Abono de ${currency}${amount.toFixed(2)} (${abonoMethod}) a factura #${selectedSale.id} de ${activeAccount.customer.name}. Saldo restante: ${currency}${finalBal.toFixed(2)}.`,
-            'info'
-          );
+          void store.auditLogs.log({
+            companyId: userData?.companyId || companyId || 'local',
+            userId: currentUser.uid || currentUser.id,
+            userName: receivedBy,
+            action: 'Abono a Factura a Crédito',
+            details: `Abono de ${currency}${amount.toFixed(2)} (${abonoMethod}) a factura #${selectedSale.id} de ${activeAccount.customer.name}. Saldo restante: ${currency}${finalBal.toFixed(2)}.`,
+            severity: 'info',
+          });
         }
         if (showToast) {
           showToast(

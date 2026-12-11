@@ -4,7 +4,6 @@ import { doc, setDoc, getDoc } from 'firebase/firestore';
 import { signInWithEmailAndPassword, onAuthStateChanged } from 'firebase/auth';
 import { db, auth } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
-import { getLocalData, saveLocalData } from '../services/localDb';
 import { openDataFolderInExplorer, revealFileInExplorer } from '../services/diskStorage';
 import LanDataConfigCard from '../components/settings/LanDataConfigCard';
 import { 

@@ -116,3 +116,18 @@ export async function saveDarkModePreference(enabled: boolean): Promise<void> {
   }
   await idbSet('schopy_dark_mode', enabled);
 }
+
+/** Lee los ajustes visuales/locales de tienda almacenados en localStorage sin depender de localDb.ts. */
+export function getLocalStoreSettings(): Record<string, any> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const stored = localStorage.getItem('schopy_store_settings');
+    if (stored) {
+      const parsed = JSON.parse(stored);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    }
+  } catch {
+    /* noop */
+  }
+  return {};
+}

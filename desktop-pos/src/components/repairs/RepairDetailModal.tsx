@@ -3,14 +3,14 @@ import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { X, Clock, Printer, ShoppingCart, CheckCircle2, Save, Smartphone, User, Lock, Wrench, Pencil, Trash2 } from 'lucide-react';
 import {
+  repairsDomain,
   REPAIR_STATUS_META,
   REPAIR_STATUS_ORDER,
   getRepairBalance,
   getRepairTotal,
-  updateRepair,
   type RepairOrder,
   type RepairStatus,
-} from '../../firebase/repairsService';
+} from '../../domain/repairs';
 import { getRepairTimeInfo, SLA_COLORS } from '../../utils/repairTime';
 import { useAuth } from '../../context/AuthContext';
 import RepairTicketPreviewModal from './RepairTicketPreviewModal';
@@ -97,7 +97,7 @@ const RepairDetailModal: React.FC<RepairDetailModalProps> = ({ isOpen, order, on
       return;
     }
     try {
-      await updateRepair(order.id, { status });
+      await repairsDomain.update(order.id, { status });
       showToast?.(`Estado: ${REPAIR_STATUS_META[status].label}`, 'success');
     } catch {
       showToast?.('No se pudo cambiar el estado', 'error');
@@ -112,7 +112,7 @@ const RepairDetailModal: React.FC<RepairDetailModalProps> = ({ isOpen, order, on
     }
     setSaving(true);
     try {
-      await updateRepair(order.id, {
+      await repairsDomain.update(order.id, {
         technicalDiagnosis: diagnosis.trim(),
         finalCost: isNaN(cost) ? 0 : cost,
         assignedTechnician: technician.trim(),
@@ -128,7 +128,7 @@ const RepairDetailModal: React.FC<RepairDetailModalProps> = ({ isOpen, order, on
   const deliverWithoutCharge = async () => {
     if (!window.confirm('¿Marcar este equipo como entregado sin cobro?')) return;
     try {
-      await updateRepair(order.id, { status: 'entregado' });
+      await repairsDomain.update(order.id, { status: 'entregado' });
       showToast?.('Equipo marcado como entregado', 'success');
     } catch {
       showToast?.('No se pudo marcar como entregado', 'error');

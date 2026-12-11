@@ -4,8 +4,7 @@ import { Search, Plus, Filter, MoreVertical, User, Mail, Phone, MapPin, Users, F
 import CustomerFormModal from '../components/customers/CustomerFormModal';
 import CustomerPricesModal from '../components/customers/CustomerPricesModal';
 import { useAuth } from '../context/AuthContext';
-import { addCustomer, deleteCustomer, updateCustomer } from '../firebase/customersService';
-import { logAuditEvent } from '../firebase/auditService';
+import { store } from '../services/store';
 import { getSaleBalanceDue, isCreditSale, roundMoney } from '../utils/creditHelpers';
 
 const Customers = ({
@@ -47,7 +46,7 @@ const Customers = ({
 
     try {
       if (editingCustomer && editingCustomer.id) {
-        await updateCustomer(editingCustomer.id, {
+        await store.customers.update(editingCustomer.id, {
           name: data.name,
           documentId: data.documentId,
           email: data.email,
@@ -66,7 +65,7 @@ const Customers = ({
           status: 'Activo',
           registeredDate: new Date().toISOString().split('T')[0]
         };
-        await addCustomer(cid, newCustomer);
+        await store.customers.create(cid, newCustomer);
         if (showToast) showToast('Cliente agregado exitosamente', 'success');
       }
       setIsModalOpen(false);
@@ -80,7 +79,7 @@ const Customers = ({
   const handleDelete = async (id: string) => {
     if (window.confirm('¿Estás seguro de eliminar este cliente?')) {
       try {
-        await deleteCustomer(id);
+        await store.customers.remove(id);
         if (showToast) showToast('Cliente eliminado', 'info');
       } catch (error) {
         console.error(error);
@@ -91,15 +90,15 @@ const Customers = ({
   };
 
   const handleSavePrices = async (customPrices: Record<string, number>) => {
-    await updateCustomer(pricesCustomer.id, { customPrices });
-    logAuditEvent(
-      userData?.companyId || companyId || 'local',
-      currentUser?.uid || currentUser?.id || 'local',
-      userData?.name || 'Usuario Local',
-      'Precios Únicos Actualizados',
-      `${pricesCustomer.name} ahora tiene ${Object.keys(customPrices).length} precio(s) único(s).`,
-      'warning'
-    );
+    await store.customers.update(pricesCustomer.id, { customPrices });
+    void store.auditLogs.log({
+      companyId: userData?.companyId || companyId || 'local',
+      userId: currentUser?.uid || currentUser?.id || 'local',
+      userName: userData?.name || 'Usuario Local',
+      action: 'Precios Únicos Actualizados',
+      details: `${pricesCustomer.name} ahora tiene ${Object.keys(customPrices).length} precio(s) único(s).`,
+      severity: 'warning',
+    });
     if (showToast) showToast('Precios únicos guardados', 'success');
   };
 

@@ -3,11 +3,8 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAuth } from './AuthContext';
-import { adjustInventoryStock } from '../firebase/inventoryService';
-import { addSale } from '../firebase/localSalesService';
-import { logAuditEvent } from '../firebase/auditService';
+import { saleModule, type PaymentMethod } from '../domain/sales';
 import { smartSearch } from '../utils/searchEngine';
-import { toDayKey } from '../utils/dateRanges';
 import { printSaleTicket } from '../utils/ticketPrinter';
 import { INTERACTIVE_GUIDES, InteractiveGuide } from '../config/interactiveGuides';
 import {
@@ -170,19 +167,16 @@ export const VoiceAssistantProvider: React.FC<ProviderProps> = ({
 
   const currency = userData?.currency || '$';
   const taxEnabled = userData?.taxEnabled !== false;
-  const baseTax = userData?.taxRate !== undefined ? userData.taxRate / 100 : 0.16;
-  const taxRateVal = taxEnabled ? baseTax : 0;
+  const taxRatePercent = userData?.taxRate !== undefined ? Number(userData.taxRate) : 16;
+  const taxRateVal = taxEnabled ? taxRatePercent / 100 : 0;
 
-  const subtotal = useMemo(
-    () =>
-      cart.reduce(
-        (acc, item) => acc + Number(item.price || 0) * Number(item.quantity || 1) * (1 - Number(item.discount || 0) / 100),
-        0
-      ),
-    [cart]
+  const voicePricing = useMemo(
+    () => saleModule.previewCheckout(cart, { taxEnabled, taxRatePercent }),
+    [cart, taxEnabled, taxRatePercent]
   );
-  const tax = subtotal * taxRateVal;
-  const total = parseFloat((subtotal + tax).toFixed(2));
+  const subtotal = voicePricing.subtotal;
+  const tax = voicePricing.tax;
+  const total = voicePricing.total;
 
   // --- Activación desde Configuración (apagado por defecto para no cargar recursos) ---
   const [voiceEnabledSetting, setVoiceEnabledSetting] = useState<boolean>(() => {
@@ -520,11 +514,10 @@ export const VoiceAssistantProvider: React.FC<ProviderProps> = ({
 
       const getEffectivePrice = (product: any, level: string, custId: string) => {
         const cust = state.customers.find((c) => c.id === custId);
-        const customPrice = cust?.customPrices?.[product.id];
-        if (customPrice && customPrice > 0) return Number(customPrice);
-        if (level === 'frequent' && product.priceFrequent) return parseFloat(product.priceFrequent);
-        if (level === 'wholesale' && product.priceWholesale) return parseFloat(product.priceWholesale);
-        return parseFloat(product.price) || 0;
+        return saleModule.resolvePrice(product, {
+          priceLevel: level as any,
+          customPrices: cust?.customPrices,
+        }).price;
       };
 
       const added: string[] = [];
@@ -665,88 +658,37 @@ export const VoiceAssistantProvider: React.FC<ProviderProps> = ({
             break;
           }
           case 'CHECKOUT': {
-            if (workingCart.length === 0) {
-              overrideReply = 'El carrito está vacío. Dime primero qué productos quieres facturar.';
-              break;
-            }
-            if (workingInvoiceType === 'credito' && !workingClientRnc) {
-              overrideReply = 'Para Crédito Fiscal necesito el R N C o cédula del cliente.';
-              break;
-            }
-            const newSub = workingCart.reduce(
-              (acc, it) => acc + Number(it.price || 0) * Number(it.quantity || 1) * (1 - Number(it.discount || 0) / 100),
-              0
-            );
-            const newTotal = parseFloat((newSub * (1 + state.taxRateVal)).toFixed(2));
-            const method = action.paymentMethod || 'Efectivo';
-
-            if (method === 'Efectivo' && action.cashReceived !== undefined && action.cashReceived < newTotal) {
-              overrideReply = `El total es ${state.currency}${newTotal.toFixed(2)}, así que ${state.currency}${action.cashReceived.toFixed(2)} no alcanza.`;
-              break;
-            }
-
-            let generatedNcf = '';
-            if (workingInvoiceType === 'consumo' || workingInvoiceType === 'credito') {
-              try {
-                const settings = JSON.parse(localStorage.getItem('schopy_store_settings') || '{}');
-                if (workingInvoiceType === 'credito') {
-                  const seq = settings.ncfCreditoSequence || 1;
-                  generatedNcf = `B01${String(seq).padStart(8, '0')}`;
-                  settings.ncfCreditoSequence = seq + 1;
-                } else {
-                  const seq = settings.ncfConsumoSequence || 1;
-                  generatedNcf = `B02${String(seq).padStart(8, '0')}`;
-                  settings.ncfConsumoSequence = seq + 1;
-                }
-                localStorage.setItem('schopy_store_settings', JSON.stringify(settings));
-              } catch {}
-            }
-
-            const cashReceived =
-              method === 'Efectivo' ? (action.cashReceived && action.cashReceived >= newTotal ? action.cashReceived : newTotal) : 0;
-            const changeDue = cashReceived > newTotal ? parseFloat((cashReceived - newTotal).toFixed(2)) : 0;
-
-            const newSale = {
-              id: `TRX-${Math.floor(100000 + Math.random() * 900000)}`,
-              items: [...workingCart],
-              total: newTotal,
+            const method = (action.paymentMethod || 'Efectivo') as PaymentMethod;
+            const knownInventoryIds = new Set<string>(state.inventory.map((i: any) => String(i.id)));
+            const checkoutRes = await saleModule.checkout({
+              companyId: effectiveCompanyId || 'local',
+              actor: { id: currentUser?.uid || currentUser?.id || 'local', name: userData?.name || 'Caja' },
+              currency: state.currency,
+              items: workingCart,
+              knownInventoryIds,
+              taxEnabled: userData?.taxEnabled !== false,
+              taxRatePercent: userData?.taxRate !== undefined ? Number(userData.taxRate) : 16,
+              deliveryFee: 0,
+              invoiceType: workingInvoiceType,
+              paymentMethod: method,
+              cashReceived: action.cashReceived,
               client: workingClientName,
               customerId: workingCustomerId || null,
               clientRnc: workingClientRnc,
-              ncf: generatedNcf,
-              invoiceType: workingInvoiceType,
               address: workingClientAddress,
               note: state.saleNote,
-              paymentMethod: method,
-              cashReceived: cashReceived || undefined,
               priceLevel: workingPriceLevel,
-              date: toDayKey(new Date()),
-              time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            };
-
-            setSalesHistory((prev) => [newSale, ...prev]);
-            if (effectiveCompanyId) addSale(effectiveCompanyId, newSale).catch(() => {});
-
-            workingCart.forEach((item) => {
-              const invItem = state.inventory.find((i) => i.id === item.id);
-              const qty = Number(item.quantity) || 0;
-              if (invItem && qty > 0) adjustInventoryStock(invItem.id, -qty).catch(() => {});
+              drawerConfig: { autoOpen: Boolean(userData?.autoOpenDrawer), printerName: userData?.printerName },
+              auditActionLabel: 'Venta por Voz IA',
             });
 
-            if (method === 'Efectivo' && userData?.autoOpenDrawer && userData?.printerName) {
-              invoke('open_cash_drawer', { printerName: userData.printerName }).catch(() => {});
+            if (!checkoutRes.ok) {
+              overrideReply = checkoutRes.error.message;
+              break;
             }
 
-            if (currentUser && effectiveCompanyId) {
-              logAuditEvent(
-                effectiveCompanyId,
-                currentUser.uid || currentUser.id,
-                userData?.name || 'Usuario Local',
-                'Venta por Voz IA',
-                `Factura #${newSale.id} por ${state.currency}${newTotal.toFixed(2)} (${method}).`,
-                'info'
-              );
-            }
+            const { sale: newSale, changeDue } = checkoutRes.value;
+            setSalesHistory((prev) => [newSale, ...prev]);
 
             if (action.printInvoice || state.autoPrintVoiceSales) {
               printSaleTicket(newSale, {
@@ -761,7 +703,7 @@ export const VoiceAssistantProvider: React.FC<ProviderProps> = ({
               });
             }
 
-            showToast(`Factura #${newSale.id} completada (${state.currency}${newTotal.toFixed(2)})`, 'success');
+            showToast(`Venta #${newSale.id} completada (${state.currency}${newSale.total.toFixed(2)})`, 'success');
             completedCheckout = true;
             workingCart = [];
             workingClientName = '';
@@ -769,7 +711,7 @@ export const VoiceAssistantProvider: React.FC<ProviderProps> = ({
             workingCustomerId = '';
             workingInvoiceType = 'ticket';
 
-            overrideReply = `¡Listo! Factura completada por ${state.currency}${newTotal.toFixed(2)} en ${method}.${changeDue > 0 ? ` El cambio a devolver es ${state.currency}${changeDue.toFixed(2)}.` : ''}`;
+            overrideReply = `¡Listo! Venta completada por ${state.currency}${newSale.total.toFixed(2)} en ${method}.${changeDue > 0 ? ` El cambio a devolver es ${state.currency}${changeDue.toFixed(2)}.` : ''}`;
             break;
           }
           case 'NAVIGATE': {
@@ -788,11 +730,11 @@ export const VoiceAssistantProvider: React.FC<ProviderProps> = ({
       setPriceLevel(workingPriceLevel);
 
       if (!completedCheckout && (added.length > 0 || notFound.length > 0)) {
-        const newSub = workingCart.reduce(
-          (acc, it) => acc + Number(it.price || 0) * Number(it.quantity || 1) * (1 - Number(it.discount || 0) / 100),
-          0
-        );
-        const newTotal = parseFloat((newSub * (1 + state.taxRateVal)).toFixed(2));
+        const preview = saleModule.previewCheckout(workingCart, {
+          taxEnabled: userData?.taxEnabled !== false,
+          taxRatePercent: userData?.taxRate !== undefined ? Number(userData.taxRate) : 16,
+        });
+        const newTotal = preview.total;
         let msg = '';
         if (added.length > 0) msg += `Agregué ${added.join(', ')}. El total va en ${state.currency}${newTotal.toFixed(2)}. `;
         if (notFound.length > 0) msg += `No encontré ${notFound.join(', ')}. `;

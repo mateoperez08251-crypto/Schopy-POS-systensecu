@@ -3,10 +3,10 @@ import { createPortal } from 'react-dom';
 import { AlertTriangle, Plus, Search, Trash2, X } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useBusiness } from '../../context/BusinessContext';
-import { subscribeToMechanics } from '../../firebase/localMechanicsService';
+import { store } from '../../services/store';
 import { smartSearch } from '../../utils/searchEngine';
-import { InvoiceItem, getInvoiceTotal, getItemsSubtotal, getLineTotal, getStockChanges, getTaxFactor } from '../../utils/invoice';
-import { getSalePaidAmount, isCreditSale, roundMoney } from '../../utils/creditHelpers';
+import { saleModule, type PaymentMethod, type SaleItem } from '../../domain/sales';
+import { calcLineTotal } from '../../utils/money';
 
 interface EditSaleModalProps {
   sale: any;
@@ -16,25 +16,19 @@ interface EditSaleModalProps {
   onSave: (updates: Record<string, any>) => Promise<void>;
 }
 
-const PAYMENT_METHODS = ['Efectivo', 'Tarjeta', 'Transferencia', 'Crédito'];
+const PAYMENT_METHODS: PaymentMethod[] = ['Efectivo', 'Tarjeta', 'Transferencia', 'Crédito'];
 const MAX_RESULTS = 6;
-
-const getProductPrice = (product: any, priceLevel?: string) => {
-  if (priceLevel === 'frequent' && product.priceFrequent) return parseFloat(product.priceFrequent);
-  if (priceLevel === 'wholesale' && product.priceWholesale) return parseFloat(product.priceWholesale);
-  return parseFloat(product.price) || 0;
-};
 
 const EditSaleModal: React.FC<EditSaleModalProps> = ({ sale, inventory, currency, onClose, onSave }) => {
   const { userData, companyId } = useAuth();
   const { hasFeature } = useBusiness();
   const effectiveCompanyId = userData?.companyId || companyId || 'local';
 
-  const originalItems: InvoiceItem[] = sale.items || [];
-  const [items, setItems] = useState<InvoiceItem[]>(originalItems);
+  const originalItems: SaleItem[] = sale.items || [];
+  const [items, setItems] = useState<SaleItem[]>(originalItems);
   const [client, setClient] = useState<string>(sale.client || '');
   const [clientRnc, setClientRnc] = useState<string>(sale.clientRnc || '');
-  const [paymentMethod, setPaymentMethod] = useState<string>(sale.paymentMethod || 'Efectivo');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>((sale.paymentMethod as PaymentMethod) || 'Efectivo');
   const [mechanicId, setMechanicId] = useState<string>(sale.mechanicId || '');
   const [note, setNote] = useState<string>(sale.note || '');
   const [mechanics, setMechanics] = useState<any[]>([]);
@@ -42,7 +36,7 @@ const EditSaleModal: React.FC<EditSaleModalProps> = ({ sale, inventory, currency
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
 
-  useEffect(() => subscribeToMechanics(effectiveCompanyId, setMechanics), [effectiveCompanyId]);
+  useEffect(() => store.mechanics.subscribe(effectiveCompanyId, setMechanics), [effectiveCompanyId]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -70,11 +64,16 @@ const EditSaleModal: React.FC<EditSaleModalProps> = ({ sale, inventory, currency
     [inventory, searchTerm]
   );
 
-  const subtotal = getItemsSubtotal(items);
-  const total = getInvoiceTotal(items, getTaxFactor(originalItems, sale.total || 0));
-  const unitsChange = Object.values(getStockChanges(originalItems, items)).reduce((sum, units) => sum + units, 0);
+  const knownInventoryIds = useMemo(() => new Set(inventory.map((p: any) => String(p.id))), [inventory]);
+  const editPreview = useMemo(
+    () => saleModule.previewEditSale(sale, items, knownInventoryIds, paymentMethod),
+    [sale, items, knownInventoryIds, paymentMethod]
+  );
+  const subtotal = editPreview.pricing.subtotal;
+  const total = editPreview.pricing.total;
+  const unitsChange = editPreview.netUnitsDelta;
 
-  const updateItem = (id: string, changes: Partial<InvoiceItem>) => {
+  const updateItem = (id: string, changes: Partial<SaleItem>) => {
     setItems(prev => prev.map(item => (item.id === id ? { ...item, ...changes } : item)));
   };
 
@@ -83,53 +82,32 @@ const EditSaleModal: React.FC<EditSaleModalProps> = ({ sale, inventory, currency
       if (prev.some(item => item.id === product.id)) {
         return prev.map(item => (item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item));
       }
-      return [...prev, { ...product, price: getProductPrice(product, sale.priceLevel), quantity: 1, discount: 0, note: '' }];
+      const resolved = saleModule.resolvePrice(product, { priceLevel: sale.priceLevel });
+      return [...prev, { ...product, price: resolved.price, regularPrice: resolved.regularPrice, quantity: 1, discount: 0, note: '' }];
     });
     setSearchTerm('');
   };
 
   const handleSave = async () => {
     if (sale.invoiceType === 'credito' && !clientRnc.trim()) {
-      setError('Una factura de Crédito Fiscal debe tener RNC / Cédula.');
+      setError('Una Venta con Comprobante Fiscal B01 debe tener RNC / Cédula.');
       return;
     }
     if (paymentMethod === 'Crédito' && !client.trim()) {
-      setError('Una venta a Crédito debe tener el nombre del cliente.');
+      setError('Una Venta a Crédito debe tener el nombre del cliente.');
       return;
     }
 
     setIsSaving(true);
     setError('');
     try {
-      const nextIsCredit = paymentMethod === 'Crédito';
-      const existingPaid = isCreditSale(sale) ? getSalePaidAmount(sale) : 0;
-      const creditUpdates = nextIsCredit
-        ? (() => {
-            const paid = Math.min(total, existingPaid);
-            const bal = roundMoney(Math.max(0, total - paid));
-            return {
-              isCredit: true,
-              amountPaid: paid,
-              balanceDue: bal <= 0.01 ? 0 : bal,
-              creditStatus: bal <= 0.01 ? 'paid' : paid > 0 ? 'partial' : 'pending',
-            };
-          })()
-        : {
-            isCredit: false,
-            amountPaid: total,
-            balanceDue: 0,
-            creditStatus: 'paid',
-          };
-
       await onSave({
         items,
-        total,
         client: client.trim(),
         clientRnc: clientRnc.trim(),
         paymentMethod,
         mechanicId: mechanicId || null,
         note: note.trim(),
-        ...creditUpdates,
       });
     } catch (e: any) {
       console.error(e);
@@ -170,7 +148,7 @@ const EditSaleModal: React.FC<EditSaleModalProps> = ({ sale, inventory, currency
             </div>
             <div>
               <label style={labelStyle}>Método de Pago</label>
-              <select value={paymentMethod} onChange={e => setPaymentMethod(e.target.value)} style={inputStyle}>
+              <select value={paymentMethod} onChange={e => setPaymentMethod(e.target.value as PaymentMethod)} style={inputStyle}>
                 {PAYMENT_METHODS.map(method => <option key={method} value={method}>{method}</option>)}
               </select>
             </div>
@@ -215,7 +193,7 @@ const EditSaleModal: React.FC<EditSaleModalProps> = ({ sale, inventory, currency
                     <td style={{ padding: '8px' }}>
                       <input type="number" min="0" max="100" aria-label={`Descuento de ${item.name}`} value={item.discount || 0} onWheel={e => e.currentTarget.blur()} onChange={e => updateItem(item.id, { discount: Math.min(100, Math.max(0, parseFloat(e.target.value) || 0)) })} style={cellInput} />
                     </td>
-                    <td style={{ padding: '8px', textAlign: 'right', fontWeight: 700, fontSize: '0.875rem' }}>{currency}{getLineTotal(item).toFixed(2)}</td>
+                    <td style={{ padding: '8px', textAlign: 'right', fontWeight: 700, fontSize: '0.875rem' }}>{currency}{calcLineTotal(item.price, item.quantity, item.discount || 0).toFixed(2)}</td>
                     <td style={{ padding: '8px', textAlign: 'center' }}>
                       <button type="button" onClick={() => setItems(prev => prev.filter(other => other.id !== item.id))} title="Eliminar artículo" aria-label={`Eliminar ${item.name}`} style={{ background: 'none', border: 'none', color: 'var(--accent-danger)', cursor: 'pointer', display: 'inline-flex', padding: '4px' }}>
                         <Trash2 size={18} />
@@ -245,7 +223,7 @@ const EditSaleModal: React.FC<EditSaleModalProps> = ({ sale, inventory, currency
                       <Plus size={14} color="var(--accent-primary)" />
                       <span style={{ flex: 1, fontWeight: 600, fontSize: '0.875rem' }}>{product.name}</span>
                       <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Stock: {product.stock || 0}</span>
-                      <span style={{ fontWeight: 700, fontSize: '0.875rem' }}>{currency}{getProductPrice(product, sale.priceLevel).toFixed(2)}</span>
+                      <span style={{ fontWeight: 700, fontSize: '0.875rem' }}>{currency}{saleModule.resolvePrice(product, { priceLevel: sale.priceLevel }).price.toFixed(2)}</span>
                     </button>
                   ))}
                 </div>
@@ -255,7 +233,7 @@ const EditSaleModal: React.FC<EditSaleModalProps> = ({ sale, inventory, currency
 
           <div style={{ marginLeft: 'auto', width: '280px', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '0.9rem' }}>
             <div className="flex-between"><span style={{ color: 'var(--text-secondary)' }}>Subtotal</span><span>{currency}{subtotal.toFixed(2)}</span></div>
-            <div className="flex-between"><span style={{ color: 'var(--text-secondary)' }}>ITBIS</span><span>{currency}{(total - subtotal).toFixed(2)}</span></div>
+            <div className="flex-between"><span style={{ color: 'var(--text-secondary)' }}>ITBIS</span><span>{currency}{editPreview.pricing.tax.toFixed(2)}</span></div>
             <div className="flex-between" style={{ paddingTop: '6px', borderTop: '1px dashed var(--border-medium)', fontWeight: 800, fontSize: '1.15rem' }}>
               <span>Total</span><span style={{ color: 'var(--accent-primary)' }}>{currency}{total.toFixed(2)}</span>
             </div>

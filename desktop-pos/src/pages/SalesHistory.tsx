@@ -22,16 +22,13 @@ import {
   MapPin,
   Package,
 } from 'lucide-react';
-import { updateSale, deleteSale } from '../firebase/localSalesService';
-import { adjustInventoryStock } from '../firebase/inventoryService';
-import { addReturn } from '../firebase/returnsService';
-import { logAuditEvent } from '../firebase/auditService';
+import { store } from '../services/store';
 import EditSaleModal from '../components/sales/EditSaleModal';
 import CustomerCreditsModal from '../components/customers/CustomerCreditsModal';
 import ExcelExportModal, { type ExcelReportOption } from '../components/excel/ExcelExportModal';
 import type { ExcelDeliveryMode, ExcelStyleMode, SalesReportId } from '../utils/excelExportPro';
 import { openDataFolderInExplorer, revealFileInExplorer } from '../services/diskStorage';
-import { getInvoiceTotal, getStockChanges, getTaxFactor } from '../utils/invoice';
+import { saleModule } from '../domain/sales';
 import {
   getCreditStatus,
   getDaysBetweenIso,
@@ -284,71 +281,72 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
 
   const handleSaveEditedSale = async (sale: any, updates: Record<string, any>) => {
     const userName = userData?.name || 'Usuario Local';
+    const knownInventoryIds = new Set<string>(inventory.map((i: any) => String(i.id)));
 
-    await updateSale(sale.docId || sale.id, {
-      ...updates,
-      editedAt: new Date().toISOString(),
-      editedBy: userName,
+    const res = await saleModule.editSale(sale, {
+      companyId: userData?.companyId || companyId || 'local',
+      actor: { id: currentUser?.uid || currentUser?.id || 'local', name: userName },
+      currency,
+      items: updates.items,
+      knownInventoryIds,
+      client: updates.client,
+      clientRnc: updates.clientRnc,
+      paymentMethod: updates.paymentMethod,
+      mechanicId: updates.mechanicId,
+      note: updates.note,
     });
 
-    try {
-      const stockChanges = getStockChanges(sale.items || [], updates.items);
-      for (const [productId, units] of Object.entries(stockChanges)) {
-        const invItem = inventory.find((i: any) => i.id === productId);
-        if (invItem) {
-          await adjustInventoryStock(productId, Number(units) || 0);
-        }
-      }
-      if (showToast) showToast('Factura actualizada correctamente.', 'success');
-    } catch (e) {
-      console.error('Error ajustando stock de la factura editada:', e);
-      if (showToast) showToast('Factura guardada, pero revisa el stock de sus artículos.', 'error');
+    if (!res.ok) {
+      throw new Error(res.error.message);
     }
 
-    const removedNames = (sale.items || [])
-      .filter((item: any) => !updates.items.some((other: any) => other.id === item.id))
-      .map((item: any) => item.name);
-    logAuditEvent(
-      userData?.companyId || companyId || 'local',
-      currentUser?.uid || currentUser?.id || 'local',
-      userName,
-      'Factura Editada',
-      `Factura #${sale.id}: total de ${currency}${(sale.total || 0).toFixed(2)} a ${currency}${updates.total.toFixed(2)}.${removedNames.length > 0 ? ` Artículos eliminados: ${removedNames.join(', ')}.` : ''}`,
-      'warning'
-    );
-
+    const stockWarning = res.value.warnings.find((w) => w.code === 'STOCK_ADJUST_FAILED');
+    if (showToast) {
+      showToast(
+        stockWarning ? stockWarning.message : 'Venta actualizada correctamente.',
+        stockWarning ? 'error' : 'success'
+      );
+    }
     setEditingSale(null);
   };
 
-  const getMaxReturnUnits = (sale: any, item: any) => (sale.items.length > 1 ? item.quantity : item.quantity - 1);
+  const getMaxReturnUnits = (sale: any, item: any) => saleModule.getMaxReturnableQty(sale, item.id);
 
   const handleReturnItem = async (item: any) => {
     const sale = returnModalSale;
     const units = Math.min(returnUnits[item.id] || 1, getMaxReturnUnits(sale, item));
-    const remaining = sale.items
-      .map((other: any) => (other.id === item.id ? { ...other, quantity: other.quantity - units } : other))
-      .filter((other: any) => other.quantity > 0);
-    const total = getInvoiceTotal(remaining, getTaxFactor(sale.items, sale.total || 0));
+    const knownInventoryIds = new Set<string>(inventory.map((i: any) => String(i.id)));
+    const supplierByProductId = new Map<string, string>(
+      inventory.map((i: any) => [String(i.id), i.supplier || 'No especificado'])
+    );
 
     setIsReturning(true);
     try {
-      await handleSaveEditedSale(sale, { items: remaining, total });
-      if (companyId) {
-        const invItem = inventory.find((i: any) => i.id === item.id);
-        await addReturn(companyId, {
-          productId: item.id,
-          productName: item.name,
-          supplier: invItem?.supplier || 'No especificado',
-          note: `Devolución parcial de Venta #${sale.id} (${units} unidad(es))`,
-        });
+      const res = await saleModule.partialReturn(sale, {
+        companyId: userData?.companyId || companyId || 'local',
+        actor: { id: currentUser?.uid || currentUser?.id || 'local', name: userData?.name || 'Usuario Local' },
+        currency,
+        itemId: String(item.id),
+        returnQuantity: units,
+        knownInventoryIds,
+        supplierByProductId,
+      });
+
+      if (!res.ok) {
+        if (showToast) showToast(res.error.message, 'error');
+        return;
       }
-      setReturnModalSale({ ...sale, items: remaining, total });
+
+      setReturnModalSale(res.value.sale);
       setReturnUnits((prev) => ({ ...prev, [item.id]: 1 }));
+      const warn = res.value.warnings.find((w) => w.code === 'STOCK_ADJUST_FAILED' || w.code === 'RETURN_LOG_FAILED');
+      if (showToast) showToast(warn ? warn.message : 'Artículo devuelto y stock actualizado.', warn ? 'error' : 'success');
     } catch (e) {
       console.error('Error devolviendo artículo:', e);
       if (showToast) showToast('No se pudo devolver el artículo.', 'error');
+    } finally {
+      setIsReturning(false);
     }
-    setIsReturning(false);
   };
 
   const filteredSales = useMemo(() => {
@@ -431,7 +429,7 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
     try {
       for (const id of selectedIds) {
         const sale = salesHistory.find((s) => s.id === id);
-        await deleteSale(sale ? sale.docId || sale.id : id);
+        await store.sales.remove(sale ? sale.docId || sale.id : id);
       }
       setSelectedIds([]);
       if (showToast) showToast('Transacciones eliminadas correctamente.', 'info');
@@ -1022,29 +1020,29 @@ const SalesHistory: React.FC<SalesHistoryProps> = ({ salesHistory, inventory, sh
                     onClick={async () => {
                       setIsReturning(true);
                       try {
-                        for (const item of returnModalSale.items || []) {
-                          const invItem = inventory.find((i: any) => i.id === item.id);
-                          if (invItem) await adjustInventoryStock(item.id, Number(item.quantity) || 0);
-                        }
-                        await updateSale(returnModalSale.docId || returnModalSale.id, { status: 'returned' });
-                        if (companyId) {
-                          for (const item of returnModalSale.items || []) {
-                            const invItem = inventory.find((i: any) => i.id === item.id);
-                            await addReturn(companyId, {
-                              productId: item.id,
-                              productName: item.name,
-                              supplier: invItem?.supplier || 'No especificado',
-                              note: `Devolución de Venta #${returnModalSale.id}`,
-                            });
-                          }
+                        const knownInventoryIds = new Set<string>(inventory.map((i: any) => String(i.id)));
+                        const supplierByProductId = new Map<string, string>(
+                          inventory.map((i: any) => [String(i.id), i.supplier || 'No especificado'])
+                        );
+                        const res = await saleModule.fullReturn(returnModalSale, {
+                          companyId: userData?.companyId || companyId || 'local',
+                          actor: { id: currentUser?.uid || currentUser?.id || 'local', name: userData?.name || 'Usuario Local' },
+                          currency,
+                          knownInventoryIds,
+                          supplierByProductId,
+                        });
+                        if (!res.ok) {
+                          if (showToast) showToast(res.error.message, 'error');
+                          return;
                         }
                         if (showToast) showToast(`Venta #${returnModalSale.id} devuelta y stock repuesto.`, 'info');
                         setReturnModalSale(null);
                       } catch (e) {
                         console.error('Error devolviendo venta:', e);
                         if (showToast) showToast('Error devolviendo la venta.', 'error');
+                      } finally {
+                        setIsReturning(false);
                       }
-                      setIsReturning(false);
                     }}
                     className="btn btn-primary"
                     style={{ background: 'var(--accent-danger)' }}

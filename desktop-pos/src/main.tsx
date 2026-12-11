@@ -6,7 +6,11 @@ import { AuthProvider } from './context/AuthContext';
 import { BusinessProvider } from './context/BusinessContext';
 import { SeasonalThemeProvider } from './context/SeasonalThemeContext';
 import { LanguageProvider } from './i18n/LanguageContext';
+import { bootstrapPersistence } from './services/autoBackup';
 import { getSyncDarkModePreference, loadDarkModePreference } from './services/uiPrefsStorage';
+
+// 0. Conectar repositorio ACID unificado (SQLite WAL / Dexie / LAN HTTP + espejo PC -> Firebase) antes del primer render
+bootstrapPersistence();
 
 function applyDarkModeClass(enabled: boolean) {
   document.body.classList.toggle('dark-mode', enabled);

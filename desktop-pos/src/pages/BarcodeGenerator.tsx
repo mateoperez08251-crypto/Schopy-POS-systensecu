@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useBusiness } from '../context/BusinessContext';
-import { updateInventoryItem } from '../firebase/inventoryService';
+import { store } from '../services/store';
 import { smartSearch } from '../utils/searchEngine';
 import {
   BarcodeFormat,
@@ -76,7 +76,7 @@ const BarcodeGenerator: React.FC<BarcodeGeneratorProps> = ({ inventory, showToas
       if (updatedName && updatedName.trim()) {
         updates.name = updatedName.trim();
       }
-      await updateInventoryItem(productId, updates);
+      await store.inventory.update(productId, updates);
       showToast?.('Código de barras y nombre guardados en el producto', 'success');
       return true;
     } catch (error) {

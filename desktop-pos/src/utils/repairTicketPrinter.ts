@@ -1,5 +1,5 @@
 import { renderBarcodeSvgMarkup } from './barcodeUtils';
-import { getRepairBalance, getRepairTotal, type RepairOrder } from '../firebase/repairsService';
+import { getRepairBalance, getRepairTotal, type RepairOrder } from '../domain/repairs';
 
 /**
  * Impresión térmica aislada (iframe) de las órdenes de Servicio Técnico:

@@ -1,14 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { useAuth } from '../context/AuthContext';
-import {
-  subscribeToMechanics,
-  addMechanic,
-  updateMechanic,
-  deleteMechanic,
-} from '../firebase/localMechanicsService';
-import { subscribeToSales } from '../firebase/localSalesService';
-import { logAuditEvent } from '../firebase/auditService';
+import { store } from '../services/store';
 import {
   Wrench,
   Plus,
@@ -120,7 +113,7 @@ const MechanicDashboard = () => {
 
   useEffect(() => {
     if (!effectiveCompanyId) return;
-    const unsubMechanics = subscribeToMechanics(effectiveCompanyId, (data) => {
+    const unsubMechanics = store.mechanics.subscribe(effectiveCompanyId, (data) => {
       const sorted = [...data].sort((a, b) =>
         String(a?.name || '').localeCompare(String(b?.name || ''), 'es', { sensitivity: 'base' })
       );
@@ -132,7 +125,7 @@ const MechanicDashboard = () => {
       });
     });
 
-    const unsubSales = subscribeToSales(effectiveCompanyId, (data) => {
+    const unsubSales = store.sales.subscribe(effectiveCompanyId, (data) => {
       setSales(data);
     });
 
@@ -376,11 +369,11 @@ const MechanicDashboard = () => {
         status: mechStatus,
       };
       if (editingMechanic?.id) {
-        await updateMechanic(editingMechanic.id, payload);
+        await store.mechanics.update(editingMechanic.id, payload);
         setAlert({ message: `Mecánico "${payload.name}" actualizado.`, type: 'success' });
       } else {
-        const newId = await addMechanic(effectiveCompanyId, payload);
-        setSelectedMechanicId(newId);
+        const created = await store.mechanics.create(effectiveCompanyId, payload);
+        setSelectedMechanicId(created.id);
         setAlert({ message: `Mecánico "${payload.name}" registrado.`, type: 'success' });
       }
       setIsMechModalOpen(false);
@@ -396,7 +389,7 @@ const MechanicDashboard = () => {
     if (!mech?.id) return;
     if (!window.confirm(`¿Eliminar al mecánico "${mech.name}"? Sus ventas históricas se conservarán.`)) return;
     try {
-      await deleteMechanic(mech.id);
+      await store.mechanics.remove(mech.id);
       if (selectedMechanicId === mech.id) setSelectedMechanicId(ALL_MECHANICS_ID);
       setAlert({ message: `Mecánico "${mech.name}" eliminado.`, type: 'success' });
     } catch (err: any) {
@@ -436,15 +429,15 @@ const MechanicDashboard = () => {
     const nextPayouts = [newPayout, ...selectedPayouts];
     setIsSavingPayout(true);
     try {
-      await updateMechanic(selectedMechanic.id, { commissionPayouts: nextPayouts });
-      logAuditEvent(
-        effectiveCompanyId,
-        currentUser?.uid || currentUser?.id || 'local',
-        currentUser?.name || userData?.name || 'Admin',
-        'Liquidación de Comisión',
-        `Pago de ${currency}${amt.toFixed(2)} (${payoutMethod}) al mecánico ${selectedMechanic.name} (${periodLabel}).`,
-        'info'
-      );
+      await store.mechanics.update(selectedMechanic.id, { commissionPayouts: nextPayouts });
+      void store.auditLogs.log({
+        companyId: effectiveCompanyId,
+        userId: currentUser?.uid || currentUser?.id || 'local',
+        userName: currentUser?.name || userData?.name || 'Admin',
+        action: 'Liquidación de Comisión',
+        details: `Pago de ${currency}${amt.toFixed(2)} (${payoutMethod}) al mecánico ${selectedMechanic.name} (${periodLabel}).`,
+        severity: 'info',
+      });
       setIsPayoutModalOpen(false);
       setAlert({ message: `Liquidación de ${currency}${amt.toFixed(2)} registrada para ${selectedMechanic.name}.`, type: 'success' });
       printPayoutReceipt(selectedMechanic, newPayout);

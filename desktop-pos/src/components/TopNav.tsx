@@ -40,8 +40,7 @@ import { subscribeSyncStatus, SyncRuntimeState } from '../services/lanSync';
 import LanConfigModal from './settings/LanConfigModal';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { db } from '../firebase/config';
-import { subscribeToInventory } from '../firebase/inventoryService';
-import { subscribeToReturns, deleteReturn, addReturn } from '../firebase/returnsService';
+import { store } from '../services/store';
 import { useVoiceAssistant } from '../context/VoiceAssistantContext';
 import { useSeasonalTheme } from '../context/SeasonalThemeContext';
 import { useT } from '../i18n/LanguageContext';
@@ -158,8 +157,8 @@ const TopNav = ({ title = '' }: { title?: string }) => {
   // Suscripción a inventario y devoluciones
   useEffect(() => {
     if (!companyId) return;
-    const unsubInv = subscribeToInventory(companyId, (items) => setInventoryItems(items));
-    const unsubRet = subscribeToReturns(companyId, (items) => {
+    const unsubInv = store.inventory.subscribe(companyId, (items) => setInventoryItems(items));
+    const unsubRet = store.returns.subscribe(companyId, (items) => {
       setReturnsList(items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
     });
     return () => {
@@ -397,7 +396,7 @@ const TopNav = ({ title = '' }: { title?: string }) => {
   const handleDeleteReturn = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     try {
-      await deleteReturn(id);
+      await store.returns.remove(id);
     } catch (err) {
       console.error('Error deleting return:', err);
     }
@@ -723,7 +722,7 @@ const TopNav = ({ title = '' }: { title?: string }) => {
                           onClick={async () => {
                             if (!selectedReturnProduct || !newReturnNote.trim() || !companyId) return;
                             try {
-                              await addReturn(companyId, {
+                              await store.returns.create(companyId, {
                                 productId: selectedReturnProduct.id,
                                 productName: selectedReturnProduct.name,
                                 supplier: returnSupplier.trim() || selectedReturnProduct.supplier || 'No especificado',

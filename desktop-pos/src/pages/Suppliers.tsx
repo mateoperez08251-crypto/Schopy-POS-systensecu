@@ -1,7 +1,7 @@
 import React, { useMemo, useState, useEffect } from 'react';
 import { Search, Plus, Filter, Edit, Building2, Mail, Phone, MapPin, Truck, FileText, Trash2, PackageSearch, AlertTriangle, X, ArrowUpDown } from 'lucide-react';
 import SupplierFormModal from '../components/suppliers/SupplierFormModal';
-import { addSupplier, updateSupplier, deleteSupplier } from '../firebase/suppliersService';
+import { store } from '../services/store';
 import { useAuth } from '../context/AuthContext';
 import { filterSuppliers } from '../utils/suppliers';
 import { normalizeString } from '../utils/searchEngine';
@@ -98,7 +98,7 @@ const Suppliers: React.FC<SuppliersProps> = ({
   const handleAddSupplier = async (data: any) => {
     try {
       if (editingSupplier && editingSupplier.id && !editingSupplier.isFromInventory) {
-        await updateSupplier(editingSupplier.id, data);
+        await store.suppliers.update(editingSupplier.id, data);
         if (showToast) showToast('Proveedor actualizado exitosamente', 'success');
       } else {
         const newSupplier = {
@@ -111,7 +111,7 @@ const Suppliers: React.FC<SuppliersProps> = ({
           status: 'Activo',
           pendingBalance: 0
         };
-        await addSupplier(effectiveCompanyId, newSupplier);
+        await store.suppliers.create(effectiveCompanyId, newSupplier);
         if (showToast) {
           showToast(
             editingSupplier?.isFromInventory
@@ -132,7 +132,7 @@ const Suppliers: React.FC<SuppliersProps> = ({
   const handleDelete = async (id: string) => {
     if (window.confirm('¿Estás seguro de que deseas eliminar este proveedor?')) {
       try {
-        await deleteSupplier(id);
+        await store.suppliers.remove(id);
         if (showToast) showToast('Proveedor eliminado exitosamente', 'success');
       } catch (error) {
         console.error(error);

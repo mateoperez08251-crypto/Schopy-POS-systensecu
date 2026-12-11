@@ -14,18 +14,13 @@ import {
   ArrowUpCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { getLocalStoreSettings } from '../services/localDb';
+import { getLocalStoreSettings } from '../services/uiPrefsStorage';
 import { getSaleDayKey, toDayKey } from '../utils/dateRanges';
 import { addPdfHeaderLogo } from '../utils/storeLogo';
 import { getCreditPayments, getSaleBalanceDue, isCreditSale } from '../utils/creditHelpers';
 import { addMoney, calcLineTotal, mulMoney, roundMoney, subMoney } from '../utils/money';
 import { saveExportedFileToDisk } from '../services/diskStorage';
-import {
-  addCashRegisterCut,
-  loadCashRegisters,
-  subscribeToCashRegisters,
-} from '../firebase/cashRegistersService';
-import { logAuditEvent } from '../firebase/auditService';
+import { store } from '../services/store';
 import RadixSelect from '../components/ui/RadixSelect';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -85,7 +80,7 @@ const CashRegister: React.FC<CashRegisterProps> = ({ salesHistory = [], showToas
 
   useEffect(() => {
     if (!effectiveCompanyId) return;
-    return subscribeToCashRegisters(effectiveCompanyId, (cuts) => {
+    return store.cashRegisters.subscribe(effectiveCompanyId, (cuts) => {
       const sorted = [...cuts].sort((a, b) =>
         String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
       );
@@ -231,7 +226,7 @@ const CashRegister: React.FC<CashRegisterProps> = ({ salesHistory = [], showToas
 
     setSubmitting(true);
     try {
-      const existing = await loadCashRegisters(effectiveCompanyId);
+      const existing = await store.cashRegisters.loadAll(effectiveCompanyId);
       const lastNum = Math.max(
         0,
         ...existing.map((c) => parseInt(String(c.displayId || '').replace('Z-', ''), 10) || 0)
@@ -284,16 +279,16 @@ const CashRegister: React.FC<CashRegisterProps> = ({ salesHistory = [], showToas
         })),
       };
 
-      const saved = await addCashRegisterCut(effectiveCompanyId, dataToSave);
+      const saved = await store.cashRegisters.create(effectiveCompanyId, dataToSave);
       if (currentUser && effectiveCompanyId) {
-        logAuditEvent(
-          effectiveCompanyId,
-          currentUser.uid || currentUser.id,
-          dataToSave.cashierName,
-          'Cierre de Caja Z',
-          `Corte ${displayId} (${dataToSave.terminalName}, ${shiftName}): Esperado ${currency}${expectedCashInDrawer.toFixed(2)}, Contado ${currency}${parsedCounted.toFixed(2)}, Dif: ${currency}${difference.toFixed(2)}.`,
-          Math.abs(difference) > 0.01 ? 'warning' : 'info'
-        );
+        void store.auditLogs.log({
+          companyId: effectiveCompanyId,
+          userId: currentUser.uid || currentUser.id,
+          userName: dataToSave.cashierName,
+          action: 'Cierre de Caja Z',
+          details: `Corte ${displayId} (${dataToSave.terminalName}, ${shiftName}): Esperado ${currency}${expectedCashInDrawer.toFixed(2)}, Contado ${currency}${parsedCounted.toFixed(2)}, Dif: ${currency}${difference.toFixed(2)}.`,
+          severity: Math.abs(difference) > 0.01 ? 'warning' : 'info',
+        });
       }
 
       setClosedRegisterData(saved);

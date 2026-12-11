@@ -15,13 +15,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import {
-  addQuote,
-  deleteQuote,
-  subscribeToQuotes,
-  updateQuote,
-  type SavedQuote,
-} from '../firebase/quotesService';
+import { store, type SavedQuote } from '../services/store';
 import { normalizeString, smartSearch } from '../utils/searchEngine';
 import { addMoney, calcLineTotal, mulMoney, roundMoney, roundQty } from '../utils/money';
 import { addDaysToIsoDate } from '../utils/creditHelpers';
@@ -77,7 +71,7 @@ const Quotes: React.FC<QuotesProps> = ({ inventory, customers, showToast }) => {
 
   useEffect(() => {
     if (!effectiveCompanyId) return;
-    return subscribeToQuotes(effectiveCompanyId, (data) => {
+    return store.quotes.subscribe(effectiveCompanyId, (data) => {
       const sorted = [...data].sort((a, b) =>
         String(b.createdAt || b.date || '').localeCompare(String(a.createdAt || a.date || ''))
       );
@@ -205,7 +199,7 @@ const Quotes: React.FC<QuotesProps> = ({ inventory, customers, showToast }) => {
     const dateStr = toDayKey(now);
     setIsSaving(true);
     try {
-      const saved = await addQuote(effectiveCompanyId, {
+      const saved = await store.quotes.create(effectiveCompanyId, {
         date: dateStr,
         time: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         validDays,
@@ -238,7 +232,7 @@ const Quotes: React.FC<QuotesProps> = ({ inventory, customers, showToast }) => {
   const handleLoadIntoPos = async (quote: SavedQuote) => {
     try {
       if (quote.status === 'pending') {
-        await updateQuote(quote.id, { status: 'converted' });
+        await store.quotes.update(quote.id, { status: 'converted' });
       }
     } catch {
       /* continúa cargando */
@@ -250,7 +244,7 @@ const Quotes: React.FC<QuotesProps> = ({ inventory, customers, showToast }) => {
   const handleDeleteQuote = async (quote: SavedQuote) => {
     if (!window.confirm(`¿Eliminar la cotización #${quote.id} de ${quote.client}?`)) return;
     try {
-      await deleteQuote(quote.id);
+      await store.quotes.remove(quote.id);
       if (showToast) showToast(`Cotización #${quote.id} eliminada.`, 'info');
     } catch (err: any) {
       if (showToast) showToast(err?.message || 'Error al eliminar cotización.', 'error');

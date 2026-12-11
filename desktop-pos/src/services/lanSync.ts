@@ -1,13 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { waitForPendingWrites } from 'firebase/firestore';
-import { db } from '../firebase/config';
-import {
-  isTauriRuntime,
-  writeCollectionToDisk,
-  readCollectionFromDisk,
-  getDataPaths,
-} from './diskStorage';
+import { getDataPaths, isTauriRuntime } from './diskStorage';
+import { notifyRepositoryReload } from './repository';
+import { defaultLanHttpClient } from './storageTransport';
 
 export type PcNetworkRole = 'standalone' | 'principal' | 'secondary';
 
@@ -40,6 +35,9 @@ const DEFAULT_PORT = 17420;
 
 export function getLanConfig(): LanConfig {
   try {
+    if (typeof localStorage === 'undefined') {
+      return { role: 'standalone', principalHost: '', port: DEFAULT_PORT };
+    }
     const raw = localStorage.getItem(LAN_CONFIG_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
@@ -67,11 +65,20 @@ export function saveLanConfig(cfg: LanConfig): LanConfig {
     port: Number(cfg.port) || DEFAULT_PORT,
   };
   try {
-    localStorage.setItem(LAN_CONFIG_KEY, JSON.stringify(clean));
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LAN_CONFIG_KEY, JSON.stringify(clean));
+    }
   } catch {
     /* noop */
   }
   return clean;
+}
+
+export function buildPrincipalBaseUrl(cfg: LanConfig = getLanConfig()): string | null {
+  const host = cfg.principalHost.trim();
+  if (!host) return null;
+  if (host.includes(':')) return `http://${host}`;
+  return `http://${host}:${cfg.port || DEFAULT_PORT}`;
 }
 
 let state: SyncRuntimeState = {
@@ -87,54 +94,7 @@ let state: SyncRuntimeState = {
 
 type Listener = (next: SyncRuntimeState) => void;
 const listeners = new Set<Listener>();
-
-// Bus reactivo en memoria para mantener sincronizadas todas las vistas locales y LAN
-// sin depender jamás de snapshots automáticos de Firebase.
-type CollectionListener = (items: any[]) => void;
-const collectionListeners = new Map<string, Set<CollectionListener>>();
-const reloadListeners = new Set<(collection?: string) => void>();
-
-export function subscribeLocalCollection(collection: string, listener: CollectionListener): () => void {
-  let set = collectionListeners.get(collection);
-  if (!set) {
-    set = new Set();
-    collectionListeners.set(collection, set);
-  }
-  set.add(listener);
-  return () => {
-    set?.delete(listener);
-  };
-}
-
-export function notifyCollectionChanged(collection: string, items: any[]): void {
-  const set = collectionListeners.get(collection);
-  if (!set) return;
-  const copy = [...items];
-  set.forEach((fn) => {
-    try {
-      fn(copy);
-    } catch {
-      /* noop */
-    }
-  });
-}
-
-export function subscribeReloadSignal(listener: (collection?: string) => void): () => void {
-  reloadListeners.add(listener);
-  return () => {
-    reloadListeners.delete(listener);
-  };
-}
-
-export function notifyReloadAllCollections(collection?: string): void {
-  reloadListeners.forEach((fn) => {
-    try {
-      fn(collection);
-    } catch {
-      /* noop */
-    }
-  });
-}
+let onRemoteLanWriteHandler: ((col?: string) => void) | null = null;
 
 function emit() {
   const snapshot = { ...state };
@@ -145,6 +105,24 @@ function emit() {
       /* noop */
     }
   });
+}
+
+export function registerRemoteLanWriteHook(handler: (col?: string) => void): void {
+  onRemoteLanWriteHandler = handler;
+}
+
+export function setLanConnectionStatus(connected: boolean): void {
+  if (getLanConfig().role !== 'secondary') return;
+  const next = connected ? 'connected' : 'disconnected';
+  if (state.lanStatus !== next) {
+    state.lanStatus = next;
+    emit();
+  }
+}
+
+export function markDiskSavedNow(): void {
+  state.lastDiskSaveAt = new Date().toISOString();
+  emit();
 }
 
 export function getSyncRuntimeState(): SyncRuntimeState {
@@ -159,43 +137,6 @@ export function subscribeSyncStatus(listener: Listener): () => void {
   };
 }
 
-function buildPrincipalBaseUrl(cfg: LanConfig): string | null {
-  const host = cfg.principalHost.trim();
-  if (!host) return null;
-  if (host.includes(':')) return `http://${host}`;
-  return `http://${host}:${cfg.port || DEFAULT_PORT}`;
-}
-
-interface LanHttpResponse {
-  status: number;
-  body: string;
-}
-
-async function lanRequest(
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
-  url: string,
-  bodyObj?: unknown
-): Promise<LanHttpResponse | null> {
-  const body = bodyObj !== undefined ? JSON.stringify(bodyObj) : null;
-  if (isTauriRuntime()) {
-    try {
-      return await invoke<LanHttpResponse>('lan_http_request', { method, url, body });
-    } catch {
-      return null;
-    }
-  }
-  try {
-    const res = await fetch(url, {
-      method,
-      headers: { 'Content-Type': 'application/json' },
-      body: body ?? undefined,
-    });
-    return { status: res.status, body: await res.text() };
-  } catch {
-    return null;
-  }
-}
-
 export async function testLanConnection(
   host: string,
   port: number = DEFAULT_PORT
@@ -203,7 +144,7 @@ export async function testLanConnection(
   const cleanHost = host.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
   if (!cleanHost) return { ok: false, url: '', error: 'Ingresa la dirección IP de la PC Principal.' };
   const baseUrl = cleanHost.includes(':') ? `http://${cleanHost}` : `http://${cleanHost}:${port}`;
-  const res = await lanRequest('GET', `${baseUrl}/api/ping`);
+  const res = await defaultLanHttpClient('GET', `${baseUrl}/api/ping`);
   if (!res || res.status !== 200) {
     return {
       ok: false,
@@ -268,8 +209,7 @@ export async function applyLanRoleConfiguration(cfg?: LanConfig): Promise<SyncRu
 
   emit();
   if (cfg) {
-    // Al cambiar de rol o conectar a una PC Principal, recargar todas las colecciones desde el origen activo
-    notifyReloadAllCollections();
+    notifyRepositoryReload();
   }
   return getSyncRuntimeState();
 }
@@ -309,13 +249,13 @@ export function initDataSyncSubsystem(): () => void {
   window.addEventListener('beforeunload', onBeforeUnload);
 
   // En PC Principal: cuando una PC Secundaria modifica algo por LAN, Rust emite 'lan-data-changed'
-  // y la PC Principal refresca esa colección en pantalla al instante.
   if (isTauriRuntime() && !tauriUnlistenLanChange) {
     void listen<string>('lan-data-changed', (event) => {
       const changedCol = typeof event.payload === 'string' ? event.payload : undefined;
       state.lastDiskSaveAt = new Date().toISOString();
       emit();
-      notifyReloadAllCollections(changedCol);
+      notifyRepositoryReload(changedCol);
+      onRemoteLanWriteHandler?.(changedCol);
     })
       .then((unlisten) => {
         tauriUnlistenLanChange = unlisten;
@@ -323,7 +263,7 @@ export function initDataSyncSubsystem(): () => void {
       .catch(() => {});
   }
 
-  // En PC Secundaria: sondeo liviano a /api/version cada 2.5s (solo 20 bytes) para refrescar al instante cuando cambia algo en la PC Principal.
+  // En PC Secundaria: sondeo liviano a /api/version cada 2.5s (solo ~20 bytes)
   if (lanVersionPollId) clearInterval(lanVersionPollId);
   lanVersionPollId = setInterval(async () => {
     const cfg = getLanConfig();
@@ -331,7 +271,7 @@ export function initDataSyncSubsystem(): () => void {
     const baseUrl = buildPrincipalBaseUrl(cfg);
     if (!baseUrl) return;
 
-    const res = await lanRequest('GET', `${baseUrl}/api/version`);
+    const res = await defaultLanHttpClient('GET', `${baseUrl}/api/version`);
     if (res && res.status === 200) {
       if (state.lanStatus !== 'connected') {
         state.lanStatus = 'connected';
@@ -344,7 +284,7 @@ export function initDataSyncSubsystem(): () => void {
           const hadPrevious = lastKnownLanVersion !== null;
           lastKnownLanVersion = ver;
           if (hadPrevious) {
-            notifyReloadAllCollections();
+            notifyRepositoryReload();
           }
         }
       } catch {
@@ -372,104 +312,16 @@ export function initDataSyncSubsystem(): () => void {
 }
 
 /**
- * Rastrea un envío unidireccional de respaldo hacia Firebase (PC -> Nube).
+ * Rastrea un envío unidireccional de respaldo hacia la nube (PC -> Nube) para proteger el cierre de ventana.
  */
 export function trackCloudWrite(writePromise: Promise<unknown>): void {
   state.pendingWrites += 1;
   emit();
 
-  Promise.allSettled([writePromise, waitForPendingWrites(db)]).finally(() => {
+  Promise.allSettled([writePromise]).finally(() => {
     state.pendingWrites = Math.max(0, state.pendingWrites - 1);
     emit();
   });
-}
-
-/**
- * Guarda una colección completa en la carpeta visible Documentos\SchopyPOS\Datos\.
- */
-export async function mirrorCollectionToDisk(collection: string, items: any[]): Promise<void> {
-  if (!Array.isArray(items)) return;
-  const written = await writeCollectionToDisk(collection, items);
-  if (written) {
-    state.lastDiskSaveAt = new Date().toISOString();
-    emit();
-  }
-}
-
-/**
- * Carga una colección desde la PC Principal (si es secundaria por LAN) o desde el disco local visible.
- * NUNCA descarga ni sobrescribe automáticamente desde Firebase.
- */
-export async function loadCollectionFromDiskOrLan<T = any>(collection: string): Promise<T[] | null> {
-  const cfg = getLanConfig();
-  if (cfg.role === 'secondary') {
-    const baseUrl = buildPrincipalBaseUrl(cfg);
-    if (baseUrl) {
-      const res = await lanRequest('GET', `${baseUrl}/api/collections/${collection}`);
-      if (res && res.status === 200) {
-        try {
-          const parsed = JSON.parse(res.body);
-          if (Array.isArray(parsed)) {
-            if (state.lanStatus !== 'connected') {
-              state.lanStatus = 'connected';
-              emit();
-            }
-            // Copia local en disco solo como caché de lectura de emergencia
-            void writeCollectionToDisk(collection, parsed);
-            return parsed as T[];
-          }
-        } catch {
-          /* fallback a disco */
-        }
-      } else if (state.lanStatus !== 'disconnected') {
-        state.lanStatus = 'disconnected';
-        emit();
-      }
-    }
-  }
-  return await readCollectionFromDisk<T>(collection);
-}
-
-/**
- * Propaga un alta/edición atómica hacia la PC Principal en LAN (si este equipo es caja secundaria).
- */
-export async function pushLanUpsert(collection: string, item: Record<string, any>): Promise<boolean> {
-  const cfg = getLanConfig();
-  if (cfg.role !== 'secondary') return false;
-  const baseUrl = buildPrincipalBaseUrl(cfg);
-  if (!baseUrl) return false;
-  const res = await lanRequest('POST', `${baseUrl}/api/collections/${collection}/upsert`, item);
-  const ok = Boolean(res && res.status === 200);
-  state.lanStatus = ok ? 'connected' : 'disconnected';
-  emit();
-  return ok;
-}
-
-export async function pushLanAdjustStock(id: string, delta: number): Promise<boolean> {
-  const cfg = getLanConfig();
-  if (cfg.role !== 'secondary') return false;
-  const baseUrl = buildPrincipalBaseUrl(cfg);
-  if (!baseUrl) return false;
-  const res = await lanRequest('POST', `${baseUrl}/api/collections/inventory/adjust-stock`, {
-    id,
-    delta,
-  });
-  const ok = Boolean(res && res.status === 200);
-  state.lanStatus = ok ? 'connected' : 'disconnected';
-  emit();
-  return ok;
-}
-
-export async function pushLanDelete(collection: string, id: string): Promise<boolean> {
-  const cfg = getLanConfig();
-  if (cfg.role !== 'secondary') return false;
-  const baseUrl = buildPrincipalBaseUrl(cfg);
-  if (!baseUrl) return false;
-  const res = await lanRequest('DELETE', `${baseUrl}/api/collections/${collection}/${encodeURIComponent(id)}`);
-  const ok = Boolean(res && res.status === 200);
-  state.lanStatus = ok ? 'connected' : 'disconnected';
-  emit();
-  return ok;
 }
 
 /**

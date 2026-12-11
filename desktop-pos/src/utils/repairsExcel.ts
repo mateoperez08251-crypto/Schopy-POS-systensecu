@@ -1,5 +1,5 @@
 import ExcelJS from 'exceljs';
-import { REPAIR_STATUS_META, getRepairBalance, getRepairTotal, type RepairOrder } from '../firebase/repairsService';
+import { REPAIR_STATUS_META, getRepairBalance, getRepairTotal, type RepairOrder } from '../domain/repairs';
 import { getRepairTimeInfo } from './repairTime';
 
 function createWorkbook(): ExcelJS.Workbook {

@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Printer, User, Wrench, Tag, Package } from 'lucide-react';
-import type { RepairOrder } from '../../firebase/repairsService';
+import type { RepairOrder } from '../../domain/repairs';
 import { useAuth } from '../../context/AuthContext';
 import {
   buildRepairPrintDocument,

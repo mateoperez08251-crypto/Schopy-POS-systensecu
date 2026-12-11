@@ -28,8 +28,8 @@ import { useAuth } from '../context/AuthContext';
 import { useBusiness } from '../context/BusinessContext';
 import { useVoiceAssistant } from '../context/VoiceAssistantContext';
 import { BUSINESS_TYPES, BusinessTypeId } from '../config/businessTypes';
-import { updateStaffLocal } from '../firebase/localStaffService';
-import { logAuditEvent } from '../firebase/auditService';
+import { saleModule, type NcfSequences } from '../domain/sales';
+import { store } from '../services/store';
 import AdminAuthorizationModal from '../components/AdminAuthorizationModal';
 import LanDataConfigCard from '../components/settings/LanDataConfigCard';
 import { useSeasonalTheme, SeasonalPref } from '../context/SeasonalThemeContext';
@@ -68,6 +68,7 @@ const Settings: React.FC = () => {
 
   const [ncfConsumoSequence, setNcfConsumoSequence] = useState(1);
   const [ncfCreditoSequence, setNcfCreditoSequence] = useState(1);
+  const [ncfBaseline, setNcfBaseline] = useState<NcfSequences | null>(null);
 
   const [requirePinForDiscount, setRequirePinForDiscount] = useState(false);
   const [requirePinForDelete, setRequirePinForDelete] = useState(false);
@@ -96,11 +97,16 @@ const Settings: React.FC = () => {
           if (data.ticketFooter) setTicketFooter(data.ticketFooter);
           if (data.printerName) setPrinterName(data.printerName);
           if (data.autoOpenDrawer !== undefined) setAutoOpenDrawer(data.autoOpenDrawer);
-          if (data.ncfConsumoSequence !== undefined) setNcfConsumoSequence(data.ncfConsumoSequence);
-          if (data.ncfCreditoSequence !== undefined) setNcfCreditoSequence(data.ncfCreditoSequence);
           if (data.requirePinForDiscount !== undefined) setRequirePinForDiscount(data.requirePinForDiscount);
           if (data.requirePinForDelete !== undefined) setRequirePinForDelete(data.requirePinForDelete);
           if (data.skipPinLogin !== undefined) setSkipPinLogin(Boolean(data.skipPinLogin));
+        }
+        // Lectura autoritativa de secuencias NCF desde SQLite WAL / LAN (ADR-0001)
+        const ncfRes = await saleModule.ncf.readSequences();
+        if (ncfRes.ok) {
+          setNcfCreditoSequence(ncfRes.value.credito);
+          setNcfConsumoSequence(ncfRes.value.consumo);
+          setNcfBaseline({ credito: ncfRes.value.credito, consumo: ncfRes.value.consumo });
         }
       } catch (err) {
         console.error('Error loading settings:', err);
@@ -166,8 +172,9 @@ const Settings: React.FC = () => {
 
     try {
       const existing = JSON.parse(localStorage.getItem('schopy_store_settings') || '{}');
+      const { ncfConsumoSequence: _oldB02, ncfCreditoSequence: _oldB01, ...restExisting } = existing;
       const settingsData = {
-        ...existing,
+        ...restExisting,
         companyName,
         logoUrl,
         address,
@@ -179,13 +186,27 @@ const Settings: React.FC = () => {
         ticketFooter,
         printerName,
         autoOpenDrawer,
-        ncfConsumoSequence,
-        ncfCreditoSequence,
         requirePinForDiscount,
         requirePinForDelete,
         skipPinLogin,
       };
       localStorage.setItem('schopy_store_settings', JSON.stringify(settingsData));
+
+      // Solo actualiza en SQLite WAL / LAN si el usuario cambió explícitamente B01 o B02 (ADR-0001)
+      if (ncfBaseline) {
+        const ncfSave = await saleModule.ncf.saveIfChanged(ncfBaseline, {
+          credito: Number(ncfCreditoSequence) || 1,
+          consumo: Number(ncfConsumoSequence) || 1,
+        });
+        if (!ncfSave.ok) {
+          setMessage({ type: 'error', text: ncfSave.error.message });
+          setIsSaving(false);
+          return;
+        }
+        setNcfBaseline({ credito: ncfSave.value.snapshot.credito, consumo: ncfSave.value.snapshot.consumo });
+        setNcfCreditoSequence(ncfSave.value.snapshot.credito);
+        setNcfConsumoSequence(ncfSave.value.snapshot.consumo);
+      }
       refreshSettings();
 
       const effectiveCid = companyId || currentUser?.companyId;
@@ -203,7 +224,7 @@ const Settings: React.FC = () => {
           setIsSaving(false);
           return;
         }
-        await updateStaffLocal(currentUser.id, { pin: newPin });
+        await store.staff.update(currentUser.id, { pin: newPin });
         setCurrentPin('');
         setNewPin('');
         sessionStorage.setItem('schopy_active_pin', newPin);
@@ -240,7 +261,7 @@ const Settings: React.FC = () => {
     setMessage({ type: '', text: '' });
 
     try {
-      await updateStaffLocal(currentUser.id, { pin: newPin });
+      await store.staff.update(currentUser.id, { pin: newPin });
       setMessage({ type: 'success', text: 'PIN actualizado exitosamente. En el próximo inicio de sesión, usa tu nuevo PIN.' });
       setCurrentPin('');
       setNewPin('');
@@ -670,14 +691,14 @@ const Settings: React.FC = () => {
                 setAuthModalOpen(false);
                 setMessage({ type: 'success', text: t('auth.success', { type: BUSINESS_TYPES[newType].label }) });
                 setTimeout(() => setMessage({ type: '', text: '' }), 3500);
-                logAuditEvent(
-                  companyId || currentUser?.companyId || 'local',
-                  currentUser?.id || 'local',
-                  currentUser?.name || 'Administrador',
-                  'Tipo de Negocio Cambiado',
-                  `De "${previous}" a "${BUSINESS_TYPES[newType].label}". Autorizado por ${authorizedBy}.`,
-                  'warning'
-                );
+                void store.auditLogs.log({
+                  companyId: companyId || currentUser?.companyId || 'local',
+                  userId: currentUser?.id || 'local',
+                  userName: currentUser?.name || 'Administrador',
+                  action: 'Tipo de Negocio Cambiado',
+                  details: `De "${previous}" a "${BUSINESS_TYPES[newType].label}". Autorizado por ${authorizedBy}.`,
+                  severity: 'warning',
+                });
               }}
             />
           </div>

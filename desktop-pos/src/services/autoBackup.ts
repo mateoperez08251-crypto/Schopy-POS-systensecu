@@ -1,30 +1,61 @@
 import {
-  doc, setDoc, getDoc, deleteDoc, getDocs, collection, query, where, writeBatch
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  setDoc,
+  waitForPendingWrites,
+  where,
+  writeBatch,
 } from 'firebase/firestore';
 import { auth, db } from '../firebase/config';
-import { getLocalData, saveLocalData, getLocalStoreSettings } from './localDb';
-import { readCollectionFromDisk, saveExportedFileToDisk } from './diskStorage';
-import { isMasterCloudBackupNode, mirrorCollectionToDisk, notifyReloadAllCollections } from './lanSync';
+import {
+  ALL_COLLECTIONS,
+  fromCloudDoc,
+  getRecordId,
+  stripUndefinedDeep,
+  toCloudPayload,
+  type CollectionName,
+} from '../schemas/posSchemas';
+import { saveExportedFileToDisk } from './diskStorage';
+import {
+  buildPrincipalBaseUrl,
+  getLanConfig,
+  isMasterCloudBackupNode,
+  markDiskSavedNow,
+  registerRemoteLanWriteHook,
+  setLanConnectionStatus,
+  trackCloudWrite,
+} from './lanSync';
+import {
+  configureActiveRepository,
+  createRepository,
+  getActiveRepository,
+  notifyRepositoryReload,
+  replaceRepositoryCollection,
+  type BatchAppliedEffect,
+  type CloudMirrorPort,
+} from './repository';
+import {
+  createDexieTransport,
+  createLanHttpTransport,
+  createTauriSqliteTransport,
+  isTauriEnvironment,
+  type StorageTransport,
+} from './storageTransport';
+import { getLocalStoreSettings } from './uiPrefsStorage';
 
-export const COLLECTIONS = [
-  'inventory',
-  'customers',
-  'sales',
-  'mechanics',
-  'staff',
-  'suppliers',
-  'receivings',
-  'quotes',
-  'repairs',
-  'returns',
-  'cash_registers',
-];
+export const COLLECTIONS: readonly CollectionName[] = ALL_COLLECTIONS;
+
 const DEFAULT_BACKUP_ID = 'local_store_backup';
 const STATS_META_KEY = 'schopy_auto_backup_stats_v2';
 
-// Firestore no acepta documentos de más de 1 MiB: el respaldo en la nube se parte en trozos.
+// Firestore no acepta documentos de más de 1 MiB ni writeBatch > 500 ops
 const MAX_CHUNK_CHARS = 700_000;
-const BATCH_LIMIT = 400;
+const BATCH_LIMIT = 450;
+const MAX_LOCALSTORAGE_AUDIT_SNAPSHOT = 300;
 
 let backupTimeout: ReturnType<typeof setTimeout> | null = null;
 let intervalId: ReturnType<typeof setInterval> | null = null;
@@ -40,34 +71,178 @@ export interface BackupStats {
   savedPath?: string | null;
 }
 
-const getDocIdOf = (col: string, item: any): string | null => {
-  const raw = col === 'sales' ? (item?.docId ?? item?.id) : (item?.id ?? item?.docId);
-  return raw === undefined || raw === null || raw === '' ? null : String(raw);
-};
-
 const getCompanyId = (companyId?: string) =>
   companyId || auth.currentUser?.uid || 'local_store';
 
 const getBackupDocId = (companyId: string) =>
   !companyId || companyId === 'local' || companyId === 'local_store' ? DEFAULT_BACKUP_ID : companyId;
 
-/**
- * Junta los datos exclusivamente desde la fuente local autoritativa:
- * Documentos\SchopyPOS\Datos\<col>.json (con respaldo a localStorage si el archivo aún no existe).
- * NUNCA mezcla datos desde la caché de Firebase para evitar que la nube reescriba información local.
- */
-const collectCollection = async (col: string, _companyId: string): Promise<any[]> => {
-  const disk = await readCollectionFromDisk<any>(col);
-  if (disk !== null) {
-    return disk;
-  }
-  return getLocalData<any>(col);
-};
+// ============================================================================
+// ESPEJO UNIDIRECCIONAL PC PRINCIPAL -> FIREBASE + BOOTSTRAP DE PERSISTENCIA
+// ============================================================================
 
-const collectAllData = async (companyId: string): Promise<Record<string, any[]>> => {
-  const rawData: Record<string, any[]> = {};
+type CoalescedCloudOp =
+  | { kind: 'set'; collection: CollectionName; id: string; payload: Record<string, any> }
+  | { kind: 'delete'; collection: CollectionName; id: string };
+
+/**
+ * Fusiona efectos aplicados sobre la misma `(collection, id)` dentro de un lote
+ * (ej. NewReceiving actualiza costo + ajusta stock del mismo producto) en una sola escritura Firestore.
+ */
+export function coalesceBatchEffectsForCloud(
+  applied: readonly BatchAppliedEffect[]
+): CoalescedCloudOp[] {
+  const byKey = new Map<string, CoalescedCloudOp>();
+
+  for (const eff of applied) {
+    if (eff.kind === 'adjust_stock' && !eff.existed) continue;
+    const key = `${eff.collection}::${eff.id}`;
+    if (eff.kind === 'delete') {
+      byKey.set(key, { kind: 'delete', collection: eff.collection, id: eff.id });
+    } else if (eff.kind === 'upsert') {
+      const payload = toCloudPayload(eff.collection, eff.record);
+      const prev = byKey.get(key);
+      if (prev && prev.kind === 'set') {
+        byKey.set(key, { kind: 'set', collection: eff.collection, id: eff.id, payload: { ...prev.payload, ...payload } });
+      } else {
+        byKey.set(key, { kind: 'set', collection: eff.collection, id: eff.id, payload });
+      }
+    } else if (eff.kind === 'adjust_stock') {
+      const prev = byKey.get(key);
+      if (prev && prev.kind === 'set') {
+        byKey.set(key, {
+          kind: 'set',
+          collection: 'inventory',
+          id: eff.id,
+          payload: { ...prev.payload, stock: eff.stock },
+        });
+      } else {
+        byKey.set(key, {
+          kind: 'set',
+          collection: 'inventory',
+          id: eff.id,
+          payload: { stock: eff.stock },
+        });
+      }
+    }
+  }
+
+  return Array.from(byKey.values());
+}
+
+/**
+ * Crea el adaptador de respaldo unidireccional PC Principal -> Firebase Firestore.
+ * Es el ÚNICO punto de persistencia que importa `firebase/config`.
+ */
+export function createFirestoreCloudMirror(): CloudMirrorPort {
+  return {
+    isEnabled(): boolean {
+      return isMasterCloudBackupNode() && Boolean(auth.currentUser);
+    },
+
+    mirrorBatch(applied: readonly BatchAppliedEffect[]): void {
+      if (!this.isEnabled()) return;
+      const ops = coalesceBatchEffectsForCloud(applied);
+      if (ops.length === 0) return;
+
+      const runner = (async () => {
+        for (let i = 0; i < ops.length; i += BATCH_LIMIT) {
+          const slice = ops.slice(i, i + BATCH_LIMIT);
+          if (slice.length === 1) {
+            const single = slice[0];
+            if (single.kind === 'delete') {
+              await deleteDoc(doc(db, single.collection, single.id));
+            } else {
+              await setDoc(doc(db, single.collection, single.id), single.payload, { merge: true });
+            }
+          } else {
+            const batch = writeBatch(db);
+            for (const op of slice) {
+              if (op.kind === 'delete') {
+                batch.delete(doc(db, op.collection, op.id));
+              } else {
+                batch.set(doc(db, op.collection, op.id), op.payload, { merge: true });
+              }
+            }
+            await batch.commit();
+          }
+        }
+        await waitForPendingWrites(db);
+      })();
+
+      trackCloudWrite(runner);
+      runner.catch((err) =>
+        console.warn('Respaldo unidireccional de lote hacia Firebase pospuesto:', err)
+      );
+    },
+
+    async fetchInitialCloudSeed(col: CollectionName, companyId: string) {
+      if (!auth.currentUser) return null;
+      const snap = await getDocs(query(collection(db, col), where('companyId', '==', companyId)));
+      const items = snap.docs.map((d) => fromCloudDoc(col, d.id, d.data()));
+      const authoritativeEmpty =
+        items.length === 0 &&
+        typeof navigator !== 'undefined' &&
+        navigator.onLine &&
+        !snap.metadata.fromCache;
+      return { items, authoritativeEmpty };
+    },
+  };
+}
+
+let persistenceBootstrapped = false;
+
+/**
+ * Conecta el repositorio ACID único con SQLite WAL (Tauri) / Dexie (Web) / LAN HTTP (Secundaria)
+ * y el espejo unidireccional PC Principal -> Firebase. Debe ejecutarse una vez en `main.tsx`.
+ */
+export function bootstrapPersistence(): void {
+  if (persistenceBootstrapped) return;
+  persistenceBootstrapped = true;
+
+  const localTransport: StorageTransport = isTauriEnvironment()
+    ? createTauriSqliteTransport()
+    : createDexieTransport();
+
+  const lanTransport = createLanHttpTransport({
+    getBaseUrl: () => buildPrincipalBaseUrl(getLanConfig()),
+    fallbackCache: localTransport,
+    onConnectionStatus: setLanConnectionStatus,
+  });
+
+  const repo = createRepository({
+    getTransport: () => (getLanConfig().role === 'secondary' ? lanTransport : localTransport),
+    isSecondary: () => getLanConfig().role === 'secondary',
+    cloud: createFirestoreCloudMirror(),
+    onLocalWrite: () => {
+      markDiskSavedNow();
+      triggerAutoBackup(2500);
+    },
+  });
+
+  configureActiveRepository(repo);
+
+  // Cuando una PC Secundaria guarda algo en la PC Principal por LAN, la Principal programa su respaldo local/nube
+  registerRemoteLanWriteHook(() => {
+    if (isMasterCloudBackupNode()) {
+      triggerAutoBackup(3500);
+    }
+  });
+}
+
+// ============================================================================
+// RESPALDOS PROGRAMADOS, EXPORTACIÓN JSON Y RESTAURACIÓN EXPLÍCITA
+// ============================================================================
+
+const collectAllData = async (): Promise<Record<CollectionName, any[]>> => {
+  const repo = getActiveRepository();
+  const rawData = {} as Record<CollectionName, any[]>;
   for (const col of COLLECTIONS) {
-    rawData[col] = await collectCollection(col, companyId);
+    try {
+      rawData[col] = await repo.loadAll<any>(col);
+    } catch {
+      rawData[col] = [];
+    }
   }
   return rawData;
 };
@@ -90,7 +265,11 @@ const splitIntoChunks = (items: any[]): any[][] => {
   return chunks;
 };
 
-const uploadBackupToCloud = async (backupDocId: string, meta: Record<string, any>, rawData: Record<string, any[]>) => {
+const uploadBackupToCloud = async (
+  backupDocId: string,
+  meta: Record<string, any>,
+  rawData: Record<string, any[]>
+) => {
   const chunkIndex: Record<string, number> = {};
   const chunkWrites: { id: string; data: any }[] = [];
 
@@ -98,7 +277,10 @@ const uploadBackupToCloud = async (backupDocId: string, meta: Record<string, any
     const chunks = splitIntoChunks(rawData[col] || []);
     chunkIndex[col] = chunks.length;
     chunks.forEach((items, n) => {
-      chunkWrites.push({ id: `${col}_${n}`, data: { collection: col, index: n, json: JSON.stringify(items) } });
+      chunkWrites.push({
+        id: `${col}_${n}`,
+        data: { collection: col, index: n, json: JSON.stringify(items) },
+      });
     });
   }
 
@@ -120,8 +302,9 @@ const uploadBackupToCloud = async (backupDocId: string, meta: Record<string, any
   if (previous?.format === 'chunked-v3' && previous.chunkVersion && previous.chunkVersion !== version) {
     for (const col of Object.keys(previous.chunkIndex || {})) {
       for (let n = 0; n < (previous.chunkIndex[col] || 0); n++) {
-        deleteDoc(doc(db, 'backups', backupDocId, 'chunks', `${previous.chunkVersion}_${col}_${n}`))
-          .catch((err) => console.warn('No se pudo borrar un trozo viejo del respaldo:', err));
+        deleteDoc(doc(db, 'backups', backupDocId, 'chunks', `${previous.chunkVersion}_${col}_${n}`)).catch(
+          (err) => console.warn('No se pudo borrar un trozo viejo del respaldo:', err)
+        );
       }
     }
   }
@@ -145,8 +328,12 @@ export const downloadCloudBackup = async (companyId?: string): Promise<any | nul
     collections[col] = [];
     const count = meta.chunkIndex?.[col] || 0;
     for (let n = 0; n < count; n++) {
-      const chunkSnap = await getDoc(doc(db, 'backups', backupDocId, 'chunks', `${meta.chunkVersion}_${col}_${n}`));
-      if (!chunkSnap.exists()) throw new Error(`Falta una parte del respaldo (${col} ${n + 1}/${count}).`);
+      const chunkSnap = await getDoc(
+        doc(db, 'backups', backupDocId, 'chunks', `${meta.chunkVersion}_${col}_${n}`)
+      );
+      if (!chunkSnap.exists()) {
+        throw new Error(`Falta una parte del respaldo (${col} ${n + 1}/${count}).`);
+      }
       collections[col].push(...JSON.parse(chunkSnap.data().json || '[]'));
     }
   }
@@ -160,12 +347,12 @@ export const performBackupNow = async (
   const now = new Date().toISOString();
   try {
     const targetCompanyId = getCompanyId(companyId);
-    const rawData = await collectAllData(targetCompanyId);
+    const rawData = await collectAllData();
 
-    const inventory = rawData['inventory'] || [];
-    const sales = rawData['sales'] || [];
-    const customers = rawData['customers'] || [];
-    const suppliers = rawData['suppliers'] || [];
+    const inventory = rawData.inventory || [];
+    const sales = rawData.sales || [];
+    const customers = rawData.customers || [];
+    const suppliers = rawData.suppliers || [];
     const settings = getLocalStoreSettings();
 
     // Seguridad: un respaldo automático nunca sobrescribe uno bueno con inventario o ventas vacíos
@@ -173,13 +360,14 @@ export const performBackupNow = async (
       const prev = getLastBackupInfo();
       if (prev) {
         if ((inventory.length === 0 && prev.inventoryCount > 0) || (sales.length === 0 && prev.salesCount > 0)) {
-          console.warn('⚠️ Respaldo automático omitido: los datos actuales están vacíos y el respaldo anterior no.');
+          console.warn('Respaldo automático omitido: los datos actuales están vacíos y el respaldo anterior no.');
           return { success: false, timestamp: now };
         }
       }
     }
 
-    const author = forcedBy || auth.currentUser?.email || (auth.currentUser ? 'Usuario Cloud' : 'Sistema Schopy POS');
+    const author =
+      forcedBy || auth.currentUser?.email || (auth.currentUser ? 'Usuario Cloud' : 'Sistema Schopy POS');
 
     const stats = {
       inventoryCount: inventory.length,
@@ -189,7 +377,7 @@ export const performBackupNow = async (
     };
 
     const fullSnapshot = {
-      version: '3.1',
+      version: '3.2',
       timestamp: now,
       backedUpBy: author,
       companyId: targetCompanyId,
@@ -199,13 +387,8 @@ export const performBackupNow = async (
       settings,
     };
 
-    // 1. CAPA 1: Espejo visible en Documentos\SchopyPOS\Datos\ y Respaldos\ (SIN límite de 5MB)
+    // 1. CAPA 1: Archivo JSON visible en Documentos\SchopyPOS\Respaldos\ (sin re-volcar SQLite innecesariamente)
     let savedPath: string | null = null;
-    for (const col of COLLECTIONS) {
-      if (rawData[col] && rawData[col].length > 0) {
-        await mirrorCollectionToDisk(col, rawData[col]);
-      }
-    }
     try {
       const saved = await saveExportedFileToDisk(
         'Respaldos',
@@ -218,21 +401,21 @@ export const performBackupNow = async (
       console.warn('No se pudo escribir respaldo automático en disco:', diskErr);
     }
 
-    // Guardar SOLO estadísticas ligeras en localStorage (libera los 5MB que antes causaban pérdida silenciosa)
+    // Metadatos ligeros en localStorage (cap de audit_logs en snapshot rápido para no saturar 5 MB)
     try {
-      // Limpiar llaves gigantes viejas de localStorage si existían
       localStorage.removeItem('schopy_pre_restore_backup');
-      const lightStats = {
-        timestamp: now,
-        backedUpBy: author,
-        stats,
-        savedPath,
-      };
+      const lightStats = { timestamp: now, backedUpBy: author, stats, savedPath };
       localStorage.setItem(STATS_META_KEY, JSON.stringify(lightStats));
       localStorage.setItem('schopy_last_auto_backup', now);
 
-      // Solo mantener snapshot en localStorage si cabe cómodamente (< 1.2 MB)
-      const jsonStr = JSON.stringify(fullSnapshot);
+      const compactSnapshot = {
+        ...fullSnapshot,
+        collections: {
+          ...rawData,
+          audit_logs: (rawData.audit_logs || []).slice(-MAX_LOCALSTORAGE_AUDIT_SNAPSHOT),
+        },
+      };
+      const jsonStr = JSON.stringify(compactSnapshot);
       if (jsonStr.length < 1_200_000) {
         localStorage.setItem('schopy_auto_backup_latest', jsonStr);
       } else {
@@ -252,8 +435,7 @@ export const performBackupNow = async (
       console.warn('Advertencia guardando metadatos en localStorage:', localErr);
     }
 
-    // 2. CAPA 2: Guardado maestro en la Nube Principal (Firebase)
-    // Solo la PC Principal (o PC Única) ejecuta respaldos automáticos a Firebase para evitar conflictos.
+    // 2. CAPA 2: Guardado unidireccional en Firebase (solo PC Principal / Única)
     const canUploadAuto = isMasterCloudBackupNode() || Boolean(forcedBy);
     const cloudDue = Boolean(forcedBy) || Date.now() - lastCloudUpload >= CLOUD_MIN_INTERVAL_MS;
     if (canUploadAuto && auth.currentUser && navigator.onLine && cloudDue) {
@@ -272,14 +454,14 @@ export const performBackupNow = async (
         );
         lastCloudUpload = Date.now();
       } catch (cloudErr) {
-        console.log('ℹ️ Respaldo guardado en disco local (nube pospuesta):', cloudErr);
+        console.log('Respaldo guardado en disco local (nube pospuesta):', cloudErr);
         if (forcedBy) return { success: false, timestamp: now, savedPath };
       }
     }
 
     return { success: true, timestamp: now, savedPath };
   } catch (error) {
-    console.error('❌ Error general durante el respaldo automático:', error);
+    console.error('Error general durante el respaldo automático:', error);
     return { success: false, timestamp: now };
   }
 };
@@ -315,13 +497,13 @@ export const getLastBackupInfo = (): BackupStats | null => {
       formattedDate: isNaN(dateObj.getTime())
         ? 'Reciente'
         : dateObj.toLocaleString('es-DO', {
-          year: 'numeric',
-          month: 'short',
-          day: 'numeric',
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-        }),
+            year: 'numeric',
+            month: 'short',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          }),
       inventoryCount: data.stats?.inventoryCount || data.collections?.inventory?.length || 0,
       salesCount: data.stats?.salesCount || data.collections?.sales?.length || 0,
       customersCount: data.stats?.customersCount || data.collections?.customers?.length || 0,
@@ -334,9 +516,6 @@ export const getLastBackupInfo = (): BackupStats | null => {
   }
 };
 
-/**
- * Guarda un respaldo completo .JSON en Documentos\SchopyPOS\Respaldos\ (visible en Explorador).
- */
 export const exportBackupAsJson = async (
   companyId?: string
 ): Promise<{ ok: boolean; savedPath: string | null; fileName: string }> => {
@@ -344,9 +523,9 @@ export const exportBackupAsJson = async (
   const fileName = `Schopy_Backup_${dateStr}.json`;
   try {
     const targetCompanyId = getCompanyId(companyId);
-    const rawData = await collectAllData(targetCompanyId);
+    const rawData = await collectAllData();
     const snapshot = {
-      version: '3.1',
+      version: '3.2',
       timestamp: new Date().toISOString(),
       backedUpBy: 'Descarga Manual',
       companyId: targetCompanyId,
@@ -366,25 +545,16 @@ export const exportBackupAsJson = async (
   }
 };
 
-const stripUndefined = (value: any): any => {
-  if (Array.isArray(value)) return value.map(stripUndefined);
-  if (value && typeof value === 'object' && value.constructor === Object) {
-    const out: Record<string, any> = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (v !== undefined) out[k] = stripUndefined(v);
-    }
-    return out;
-  }
-  return value;
-};
-
 export interface RestoreResult {
   success: boolean;
   restored: Record<string, number>;
   message?: string;
 }
 
-export const restoreSnapshotToDatabase = async (snapshot: any, companyId?: string): Promise<RestoreResult> => {
+export const restoreSnapshotToDatabase = async (
+  snapshot: any,
+  companyId?: string
+): Promise<RestoreResult> => {
   const restored: Record<string, number> = {};
   const targetCompanyId = getCompanyId(companyId);
 
@@ -400,16 +570,16 @@ export const restoreSnapshotToDatabase = async (snapshot: any, companyId?: strin
     return { success: false, restored, message: 'El respaldo no tiene datos válidos.' };
   }
 
-  // Copia de seguridad previa en disco visible (NO en localStorage)
+  // Copia previa en disco visible (nunca en localStorage)
   try {
-    const current = await collectAllData(targetCompanyId);
+    const current = await collectAllData();
     const dateStr = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     await saveExportedFileToDisk(
       'Respaldos',
       `Schopy_Previo_A_Restaurar_${dateStr}.json`,
       JSON.stringify(
         {
-          version: '3.1',
+          version: '3.2',
           timestamp: new Date().toISOString(),
           backedUpBy: 'Copia automática antes de restaurar',
           companyId: targetCompanyId,
@@ -434,31 +604,24 @@ export const restoreSnapshotToDatabase = async (snapshot: any, companyId?: strin
       for (let i = 0; i < items.length; i += BATCH_LIMIT) {
         const batch = writeBatch(db);
         for (const item of items.slice(i, i + BATCH_LIMIT)) {
-          const docId = getDocIdOf(col, item);
+          const docId = getRecordId(col, item);
           if (!docId) continue;
-          const { docId: _docId, ...rest } = item || {};
-          const data: Record<string, any> =
-            col === 'sales'
-              ? rest
-              : (() => {
-                const { id: _id, ...r } = rest;
-                return r;
-              })();
-          batch.set(doc(db, col, docId), stripUndefined({ ...data, companyId: targetCompanyId }));
+          const payload = toCloudPayload(col, { ...item, companyId: targetCompanyId });
+          batch.set(doc(db, col, docId), stripUndefinedDeep(payload));
           restored[col]++;
         }
         await batch.commit();
       }
 
-      await mirrorCollectionToDisk(col, items);
-      saveLocalData(col, items);
+      await replaceRepositoryCollection(col, items);
     }
 
     if (snapshot?.settings && typeof snapshot.settings === 'object') {
       localStorage.setItem('schopy_store_settings', JSON.stringify(snapshot.settings));
     }
 
-    notifyReloadAllCollections();
+    markDiskSavedNow();
+    notifyRepositoryReload();
     return { success: true, restored };
   } catch (e: any) {
     console.error('Error restaurando el respaldo en la base de datos:', e);
@@ -471,7 +634,7 @@ export const restoreSnapshotToDatabase = async (snapshot: any, companyId?: strin
 };
 
 /**
- * Descarga manual bajo pedido del usuario (Firebase Nube -> Disco local de esta PC).
+ * Descarga manual bajo pedido del usuario (Firebase Nube -> SQLite WAL / Dexie local de esta PC).
  * NUNCA se ejecuta automáticamente: solo cuando el usuario presiona "Traer datos desde Firebase".
  */
 export const pullDataFromFirebaseCloud = async (companyId?: string): Promise<RestoreResult> => {
@@ -487,14 +650,14 @@ export const pullDataFromFirebaseCloud = async (companyId?: string): Promise<Res
 
   // 1. Copia de seguridad automática de lo que tiene esta PC antes de reemplazar
   try {
-    const current = await collectAllData(targetCompanyId);
+    const current = await collectAllData();
     const dateStr = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     await saveExportedFileToDisk(
       'Respaldos',
       `Schopy_Previo_A_Traer_Nube_${dateStr}.json`,
       JSON.stringify(
         {
-          version: '3.1',
+          version: '3.2',
           timestamp: new Date().toISOString(),
           backedUpBy: 'Copia automática antes de traer datos de Firebase',
           companyId: targetCompanyId,
@@ -511,7 +674,6 @@ export const pullDataFromFirebaseCloud = async (companyId?: string): Promise<Res
   }
 
   try {
-    // 2. Intentar primero el respaldo empaquetado más reciente; si falta alguna colección, leer directo de Firestore
     let cloudBackupCols: Record<string, any[]> = {};
     try {
       const snap = await downloadCloudBackup(targetCompanyId);
@@ -526,27 +688,20 @@ export const pullDataFromFirebaseCloud = async (companyId?: string): Promise<Res
       let items: any[] = [];
       try {
         const snap = await getDocs(query(collection(db, col), where('companyId', '==', targetCompanyId)));
-        items = snap.docs.map((d) =>
-          col === 'sales' ? { ...d.data(), docId: d.id } : { id: d.id, ...d.data() }
-        );
+        items = snap.docs.map((d) => fromCloudDoc(col, d.id, d.data()));
       } catch {
         /* fallback al respaldo chunked */
       }
 
       const backupList = Array.isArray(cloudBackupCols[col]) ? cloudBackupCols[col] : [];
-      // Usar la fuente de nube más completa entre la colección en Firebase y el respaldo chunked
       const chosen = backupList.length > items.length ? backupList : items;
       restored[col] = chosen.length;
 
-      await mirrorCollectionToDisk(col, chosen);
-      try {
-        saveLocalData(col, chosen);
-      } catch {
-        /* disco físico ya tiene los datos */
-      }
+      await replaceRepositoryCollection(col, chosen);
     }
 
-    notifyReloadAllCollections();
+    markDiskSavedNow();
+    notifyRepositoryReload();
     return {
       success: true,
       restored,
@@ -562,19 +717,19 @@ export const pullDataFromFirebaseCloud = async (companyId?: string): Promise<Res
   }
 };
 
-export const restoreFromSnapshot = (snapshot: any): boolean => {
+export const restoreFromSnapshot = async (snapshot: any): Promise<boolean> => {
   try {
     const collectionsData = snapshot.collections || snapshot;
-    COLLECTIONS.forEach((col) => {
+    for (const col of COLLECTIONS) {
       if (Array.isArray(collectionsData[col])) {
-        void mirrorCollectionToDisk(col, collectionsData[col]);
-        saveLocalData(col, collectionsData[col]);
+        await replaceRepositoryCollection(col, collectionsData[col]);
       }
-    });
+    }
     if (snapshot.settings) {
       localStorage.setItem('schopy_store_settings', JSON.stringify(snapshot.settings));
     }
-    notifyReloadAllCollections();
+    markDiskSavedNow();
+    notifyRepositoryReload();
     return true;
   } catch (e) {
     console.error('Error restaurando snapshot:', e);

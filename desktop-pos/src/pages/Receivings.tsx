@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Search, Plus, Filter, PackagePlus, Calendar, ArrowRight, User } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { subscribeToReceivings, Receiving } from '../firebase/localReceivingsService';
+import { store, type Receiving } from '../services/store';
 import { useAuth } from '../context/AuthContext';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -23,7 +23,7 @@ const Receivings = ({ suppliers }: { suppliers?: any[] }) => {
 
   useEffect(() => {
     if (!effectiveCompanyId) return;
-    const unsub = subscribeToReceivings(effectiveCompanyId, (data) => {
+    const unsub = store.receivings.subscribe(effectiveCompanyId, (data) => {
       setReceivings(data.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()));
     });
     return () => unsub();

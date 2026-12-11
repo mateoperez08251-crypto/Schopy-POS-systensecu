@@ -17,8 +17,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
-import { updateSale } from '../../firebase/localSalesService';
-import { logAuditEvent } from '../../firebase/auditService';
+import { store } from '../../services/store';
 import {
   addDaysToIsoDate,
   getCreditPayments,
@@ -262,21 +261,23 @@ const CustomerCreditsModal: React.FC<CustomerCreditsModalProps> = ({
 
     setIsUpdatingDueDate(true);
     try {
+      const tx = store.batch();
       for (const sale of targets) {
-        await updateSale(sale.docId || sale.id, {
+        tx.sales.update(sale.docId || sale.id, {
           dueDate: editedDueDate,
         });
       }
-      logAuditEvent(
-        userData?.companyId || companyId || 'local',
-        currentUser?.uid || currentUser?.id || 'local',
-        userData?.name || currentUser?.name || 'Caja',
-        'Fecha de Pago Actualizada',
-        paymentScope === 'all'
+      await tx.commit('No se pudo actualizar la fecha de pago.');
+      void store.auditLogs.log({
+        companyId: userData?.companyId || companyId || 'local',
+        userId: currentUser?.uid || currentUser?.id || 'local',
+        userName: userData?.name || currentUser?.name || 'Caja',
+        action: 'Fecha de Pago Actualizada',
+        details: paymentScope === 'all'
           ? `Fecha límite actualizada a ${editedDueDate} para ${targets.length} factura(s) pendiente(s) de ${headerName}.`
           : `Fecha límite de factura #${targets[0].id} (${headerName}) cambiada a ${editedDueDate}.`,
-        'info'
-      );
+        severity: 'info',
+      });
       if (showToast) {
         showToast(
           paymentScope === 'all'
@@ -328,6 +329,7 @@ const CustomerCreditsModal: React.FC<CustomerCreditsModalProps> = ({
           String(a.date || a.createdAt || '').localeCompare(String(b.date || b.createdAt || ''))
         );
 
+        const tx = store.batch();
         for (let i = 0; i < orderedPending.length && remainingToApply > 0.009; i += 1) {
           const sale = orderedPending[i];
           const saleBal = getSaleBalanceDue(sale);
@@ -351,7 +353,7 @@ const CustomerCreditsModal: React.FC<CustomerCreditsModalProps> = ({
           const nextBal = roundMoney(Math.max(0, totalSale - nextPaid));
           const nextStatus = nextBal <= 0.01 ? 'paid' : 'partial';
 
-          await updateSale(sale.docId || sale.id, {
+          tx.sales.update(sale.docId || sale.id, {
             isCredit: true,
             amountPaid: nextPaid,
             balanceDue: nextBal <= 0.01 ? 0 : nextBal,
@@ -364,17 +366,18 @@ const CustomerCreditsModal: React.FC<CustomerCreditsModalProps> = ({
           touchedCount += 1;
           if (nextBal <= 0.01) closedCount += 1;
         }
+        await tx.commit('No se pudo registrar el cobro general de crédito.');
 
         const newTotalPending = Math.max(0, roundMoney(totalPending - appliedTotal));
 
-        logAuditEvent(
-          userData?.companyId || companyId || 'local',
-          currentUser?.uid || currentUser?.id || 'local',
-          receivedBy,
-          'Cobro General de Crédito',
-          `Cobro general de ${currency}${appliedTotal.toFixed(2)} (${abonoMethod}) para ${headerName} aplicado a ${touchedCount} factura(s). Saldo restante: ${currency}${newTotalPending.toFixed(2)}.`,
-          'info'
-        );
+        void store.auditLogs.log({
+          companyId: userData?.companyId || companyId || 'local',
+          userId: currentUser?.uid || currentUser?.id || 'local',
+          userName: receivedBy,
+          action: 'Cobro General de Crédito',
+          details: `Cobro general de ${currency}${appliedTotal.toFixed(2)} (${abonoMethod}) para ${headerName} aplicado a ${touchedCount} factura(s). Saldo restante: ${currency}${newTotalPending.toFixed(2)}.`,
+          severity: 'info',
+        });
 
         const summaryPayment: CreditPayment = {
           id: `ABP-ALL-${Date.now()}`,
@@ -433,7 +436,7 @@ const CustomerCreditsModal: React.FC<CustomerCreditsModalProps> = ({
         const nextBalance = roundMoney(Math.max(0, totalSale - nextPaid));
         const nextStatus = nextBalance <= 0.01 ? 'paid' : 'partial';
 
-        await updateSale(selectedSale.docId || selectedSale.id, {
+        await store.sales.update(selectedSale.docId || selectedSale.id, {
           isCredit: true,
           amountPaid: nextPaid,
           balanceDue: nextBalance <= 0.01 ? 0 : nextBalance,
@@ -441,14 +444,14 @@ const CustomerCreditsModal: React.FC<CustomerCreditsModalProps> = ({
           creditPayments: nextPayments,
         });
 
-        logAuditEvent(
-          userData?.companyId || companyId || 'local',
-          currentUser?.uid || currentUser?.id || 'local',
-          receivedBy,
-          'Abono de Crédito Registrado',
-          `Abono de ${currency}${appliedAmount.toFixed(2)} (${abonoMethod}) a factura #${selectedSale.id} de ${selectedSale.client || customer?.name || 'Cliente'}. Saldo restante: ${currency}${(nextBalance <= 0.01 ? 0 : nextBalance).toFixed(2)}.`,
-          'info'
-        );
+        void store.auditLogs.log({
+          companyId: userData?.companyId || companyId || 'local',
+          userId: currentUser?.uid || currentUser?.id || 'local',
+          userName: receivedBy,
+          action: 'Abono de Crédito Registrado',
+          details: `Abono de ${currency}${appliedAmount.toFixed(2)} (${abonoMethod}) a factura #${selectedSale.id} de ${selectedSale.client || customer?.name || 'Cliente'}. Saldo restante: ${currency}${(nextBalance <= 0.01 ? 0 : nextBalance).toFixed(2)}.`,
+          severity: 'info',
+        });
 
         setLastReceipt({
           sale: { ...selectedSale, amountPaid: nextPaid, balanceDue: nextBalance },
