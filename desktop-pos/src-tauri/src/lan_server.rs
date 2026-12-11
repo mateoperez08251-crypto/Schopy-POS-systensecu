@@ -94,6 +94,7 @@ impl LanServerHandle {
         self.addr.port()
     }
 
+    #[allow(dead_code)]
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
